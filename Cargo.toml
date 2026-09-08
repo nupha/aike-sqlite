@@ -1,0 +1,18 @@
+[package]
+name = "aike_sqlite"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sqlite"
+crate-type = ["cdylib"]
+
+[dependencies]
+zuqe_zapi = { path = "../zuqe-zapi" }
+zuqe_zapi_macros = { path = "../zuqe-zapi-macros" }
+rusqlite = { version = "0.40", features = ["bundled", "vtab", "backup", "load_extension", "serialize", "window"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+crossbeam-channel = "0.5"
+once_cell = "1.19"

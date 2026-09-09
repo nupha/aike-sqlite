@@ -57,7 +57,7 @@ struct TxIterData {
 }
 
 impl ZqAsyncIterable for TxIterData {
-    fn next<'a>(&'a mut self, ctx: ZqCtx<'a>) -> Result<Option<ZqValue<'a>>, ZqError> {
+    fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
         match self.rows.pop_front() {
             Some(row) => {
                 let obj = ctx.object();
@@ -73,9 +73,9 @@ impl ZqAsyncIterable for TxIterData {
                         util::sqlite_value_to_js(ctx, &val, self.safe_integers)?,
                     )?;
                 }
-                Ok(Some(obj))
+                Ok(AsyncIterResult::Value(obj))
             }
-            None => Ok(None),
+            None => Ok(AsyncIterResult::Done),
         }
     }
 }
@@ -183,14 +183,6 @@ impl JSTransaction {
             column_names,
             safe_integers,
         })
-        // tx_fetcher::new_async_iterator(
-        //     cx,
-        //     TxIterData {
-        //         rows: rows.into(),
-        //         column_names,
-        //         safe_integers,
-        //     },
-        // )
     }
 
     #[zq_method]

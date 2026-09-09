@@ -552,7 +552,7 @@ struct DbIterData {
 }
 
 impl ZqAsyncIterable for DbIterData {
-    fn next<'a>(&'a mut self, ctx: ZqCtx<'a>) -> Result<Option<ZqValue<'a>>, ZqError> {
+    fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
         match self.rows.pop_front() {
             Some(row) => {
                 let obj = ctx.object();
@@ -568,9 +568,9 @@ impl ZqAsyncIterable for DbIterData {
                         util::sqlite_value_to_js(ctx, &val, self.safe_integers)?,
                     )?;
                 }
-                Ok(Some(obj))
+                Ok(AsyncIterResult::Value(obj))
             }
-            None => Ok(None),
+            None => Ok(AsyncIterResult::Done),
         }
     }
 }

@@ -17,36 +17,52 @@ export interface Changes {
 export class Database {
   constructor(path: string, options?: DatabaseOptions);
 
-  // Single-statement blocks (async)
   execute(sql: string, ...bindings: unknown[]): Promise<Changes>;
-  query<Row = Record<string, unknown>>(sql: string, ...bindings: unknown[]): AsyncIterableIterator<Row>;
-  queryOne<Row = Record<string, unknown>>(sql: string, ...bindings: unknown[]): Promise<Row | null>;
+  query<Row = Record<string, unknown>>(
+    sql: string,
+    ...bindings: unknown[]
+  ): AsyncIterableIterator<Row>;
+  queryOne<Row = Record<string, unknown>>(
+    sql: string,
+    ...bindings: unknown[]
+  ): Promise<Row | null>;
 
   serialize(name?: string): Promise<Uint8Array>;
-  static deserialize(buf: ArrayBufferLike, options?: DatabaseOptions): Promise<Database>;
+  static deserialize(buf: ArrayBufferLike, options?: DatabaseOptions): Database;
 
   begin(kind?: "deferred" | "immediate" | "exclusive"): Transaction;
 
-  loadExtension(path: string): void;
-  fileControl(cmd: number, value: unknown): void;
+  loadExtension(path: string): Promise<void>;
+  fileControl(cmd: number, value?: number): Promise<void>;
 
   close(throwOnError?: boolean): void;
 }
 
 export class Transaction {
-  // Statements tagged with this tx: execute while active, or buffer into its pending block
   execute(sql: string, ...bindings: unknown[]): Promise<Changes>;
-  query<Row = Record<string, unknown>>(sql: string, ...bindings: unknown[]): AsyncIterableIterator<Row>;
-  queryOne<Row = Record<string, unknown>>(sql: string, ...bindings: unknown[]): Promise<Row | null>;
+  query<Row = Record<string, unknown>>(
+    sql: string,
+    ...bindings: unknown[]
+  ): AsyncIterableIterator<Row>;
+  queryOne<Row = Record<string, unknown>>(
+    sql: string,
+    ...bindings: unknown[]
+  ): Promise<Row | null>;
 
-  // Partial-rollback marker in this block (SQL SAVEPOINT/ROLLBACK TO) - not a nested transaction
   savepoint(): Savepoint;
 
-  commit(): Promise<void>;    // closes the tx; worker promotes the next pending block
+  commit(): Promise<void>;
   rollback(): Promise<void>;
 }
 
 export class Savepoint {
-  rollback(): Promise<void>;    // ROLLBACK TO sp<N> - discard statements after the savepoint
-  release(): Promise<void>;     // RELEASE sp<N>; implicit at commit
+  rollback(): Promise<void>;
+  release(): Promise<void>;
+}
+
+export class QueryIterator {
+  next(): Promise<{
+    value: Record<string, unknown> | undefined;
+    done: boolean;
+  }>;
 }

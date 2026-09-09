@@ -57,7 +57,7 @@ struct TxIterData {
 }
 
 impl ZqAsyncIterable for TxIterData {
-    fn fetch<'a>(&'a mut self, ctx: ZqCtx<'a>) -> Result<Option<ZqValue<'a>>, ZqError> {
+    fn next<'a>(&'a mut self, ctx: ZqCtx<'a>) -> Result<Option<ZqValue<'a>>, ZqError> {
         match self.rows.pop_front() {
             Some(row) => {
                 let obj = ctx.object();

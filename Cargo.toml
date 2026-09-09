@@ -10,7 +10,16 @@ crate-type = ["cdylib"]
 [dependencies]
 zuqe_zapi = { path = "../zuqe-zapi" }
 zuqe_zapi_macros = { path = "../zuqe-zapi-macros" }
-rusqlite = { version = "0.40", features = ["bundled", "vtab", "backup", "load_extension", "serialize", "window"] }
+rusqlite = { version = "0.40", features = [
+    "bundled",
+    "vtab",
+    "backup",
+    "load_extension",
+    "serialize",
+    "window",
+] }
+sqlite-vec = "0.1"
+zerocopy = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 log = "0.4"

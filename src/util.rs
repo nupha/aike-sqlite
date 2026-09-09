@@ -24,13 +24,27 @@ pub fn js_to_sqlite_value(cx: ZqCtx, val: ZqValue) -> Result<rusqlite::types::Va
                 let bytes = uint8_array_to_bytes(cx, val)?;
                 Ok(rusqlite::types::Value::Blob(bytes))
             } else {
-                // Check if it's a BigInt
-                let is_bigint = is_bigint(cx, val)?;
-                if is_bigint {
-                    let n = bigint_to_i64(cx, val)?;
-                    Ok(rusqlite::types::Value::Integer(n))
+                // Check if it's a Float32Array (for sqlite-vec)
+                let is_float32_array = is_float32_array(cx, val)?;
+                if is_float32_array {
+                    let bytes = float32_array_to_bytes(cx, val)?;
+                    Ok(rusqlite::types::Value::Blob(bytes))
                 } else {
-                    Err(ZqError::type_error("cannot convert object to SQLite value"))
+                    // Check if it's a BigInt
+                    let is_bigint = is_bigint(cx, val)?;
+                    if is_bigint {
+                        let n = bigint_to_i64(cx, val)?;
+                        Ok(rusqlite::types::Value::Integer(n))
+                    } else {
+                        // Check if it's a regular Array (convert to JSON string)
+                        let is_array = is_array(cx, val)?;
+                        if is_array {
+                            let json_str = array_to_json_string(cx, val)?;
+                            Ok(rusqlite::types::Value::Text(json_str))
+                        } else {
+                            Err(ZqError::type_error("cannot convert object to SQLite value"))
+                        }
+                    }
                 }
             }
         }
@@ -133,6 +147,20 @@ fn is_uint8_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     Ok(name_str == "Uint8Array")
 }
 
+/// Check if a JS value is a Float32Array.
+fn is_float32_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
+    let constructor = val.get(cx, "constructor")?;
+    if constructor.is_undefined() {
+        return Ok(false);
+    }
+    let name = constructor.get(cx, "name")?;
+    if name.is_undefined() {
+        return Ok(false);
+    }
+    let name_str = name.as_string(cx)?;
+    Ok(name_str == "Float32Array")
+}
+
 /// Check if a JS value is a BigInt.
 fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     // Check constructor name
@@ -158,6 +186,34 @@ pub fn uint8_array_to_bytes(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<Vec<u8>, 
         bytes.push(byte);
     }
     Ok(bytes)
+}
+
+/// Convert Float32Array to Vec<u8> (raw bytes for sqlite-vec).
+fn float32_array_to_bytes(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<Vec<u8>, ZqError> {
+    let len = val.get(cx, "length")?.as_f64(cx)? as usize;
+    let mut bytes = Vec::with_capacity(len * 4);
+    for i in 0..len {
+        let key = cx.number(i as f64);
+        let f = val.get(cx, key)?.as_f64(cx)? as f32;
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// Check if a JS value is an Array.
+fn is_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
+    let array = cx.get_global("Array")?;
+    let is_array_fn = array.get(cx, "isArray")?;
+    let result = cx.call_function(is_array_fn, array, &[val])?;
+    result.as_bool(cx)
+}
+
+/// Convert a JS array to a JSON string for SQLite TEXT storage.
+fn array_to_json_string(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
+    let json = cx.get_global("JSON")?;
+    let stringify = json.get(cx, "stringify")?;
+    let result = cx.call_function(stringify, json, &[val])?;
+    result.as_string(cx)
 }
 
 /// Convert Vec<u8> to Uint8Array.

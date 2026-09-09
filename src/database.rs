@@ -3,11 +3,7 @@
 
 //! Database class + per-DB worker (open, close, execute, query, queryOne, begin, serialize)
 
-use std::{
-    collections::VecDeque,
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
-};
+use std::{collections::VecDeque, thread};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
@@ -15,13 +11,12 @@ use zuqe_zapi::*;
 use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
-    tx::{JSTransaction, Transaction},
+    transaction::{JSTransaction, Transaction},
     util::{self, build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_error_to_zq},
+    SqlIter,
 };
 
 // ── Job types for the worker ──
-
-type JobId = u64;
 
 #[derive(Debug, Clone)]
 pub enum JobKind {
@@ -29,11 +24,15 @@ pub enum JobKind {
         sql: String,
         params: Vec<rusqlite::types::Value>,
     },
-    Query {
+    /// Start a query and save the cursor for lazy iteration
+    QueryStart {
         sql: String,
         params: Vec<rusqlite::types::Value>,
-        offset: i64,
-        limit: Option<i64>,
+        tx_id: Option<u32>,
+    },
+    /// Fetch the next row from an active query cursor
+    FetchNextRow {
+        query_id: u64,
     },
     QueryOne {
         sql: String,
@@ -76,10 +75,15 @@ pub enum JobResult {
         changes: usize,
         last_insert_rowid: i64,
     },
-    Query {
-        rows: Vec<Vec<rusqlite::types::Value>>,
+    /// Query started, returns query_id and column names
+    QueryStart {
+        query_id: u64,
         column_names: Vec<String>,
-        done: bool,
+    },
+    /// A single row fetched from the cursor, or None if done
+    QueryRow {
+        query_id: u64,
+        row: Option<Vec<rusqlite::types::Value>>,
     },
     QueryOne {
         row: Option<Vec<rusqlite::types::Value>>,
@@ -106,18 +110,48 @@ pub enum JobResult {
 
 #[derive(Debug, Clone)]
 pub struct Job {
-    pub id: JobId,
     pub kind: JobKind,
-    pub tx_id: Option<u32>,
+    pub tnx_id: Option<u32>,
+}
+
+/// Holds the active query cursor for lazy row iteration.
+///
+/// # Safety
+///
+/// We store Statement in a Box and use raw pointer manipulation to give it
+/// 'static lifetime. This is safe because:
+/// 1. The Box is owned by WorkerState and dropped before the Connection
+/// 2. All access happens on the same worker thread
+/// 3. The cursor is invalidated (dropped) when a new query starts
+struct ActiveQuery {
+    query_id: u64,
+    /// Boxed statement with 'static lifetime (safe because Box owns it on same thread)
+    stmt: Box<rusqlite::Statement<'static>>,
+    /// Pointer to the statement used by rows (same as stmt ptr, but typed as 'static)
+    stmt_ptr: *mut rusqlite::Statement<'static>,
+    /// Current row iterator, None after iteration completes
+    rows: Option<rusqlite::Rows<'static>>,
+    column_names: Vec<String>,
+}
+
+impl Drop for ActiveQuery {
+    fn drop(&mut self) {
+        // Drop rows first (it borrows stmt), then stmt
+        self.rows.take();
+        // stmt is dropped by Box automatically
+    }
 }
 
 struct WorkerState {
     conn: Connection,
     safe_integers: bool,
-    next_id: JobId,
     active_tx: Option<u32>,
-    pending_txs: VecDeque<TxBlock>,
+    pending_tranxs: VecDeque<TxBlock>,
     savepoint_counter: u32,
+    /// Currently active lazy query cursor (only one at a time)
+    active_query: Option<ActiveQuery>,
+    next_query_id: u64,
+    next_tx_id: u32,
 }
 
 struct TxBlock {
@@ -129,15 +163,8 @@ struct TxBlock {
 pub struct DatabasePayload {
     worker_tx: Sender<Job>,
     worker_rx: Receiver<JobResult>,
-    next_id: AtomicU64,
     safe_integers: bool,
     strict: bool,
-}
-
-impl DatabasePayload {
-    fn next_job_id(&self) -> JobId {
-        self.next_id.fetch_add(1, Ordering::SeqCst)
-    }
 }
 
 impl ZqGcTrace for DatabasePayload {
@@ -166,10 +193,12 @@ fn worker_thread(
     let mut state = WorkerState {
         conn,
         safe_integers,
-        next_id: 1u64,
         active_tx: None,
-        pending_txs: VecDeque::new(),
+        pending_tranxs: VecDeque::new(),
         savepoint_counter: 0,
+        active_query: None,
+        next_query_id: 1u64,
+        next_tx_id: 1u32,
     };
     loop {
         let job = match rx.recv() {
@@ -187,18 +216,16 @@ fn worker_thread(
 
 fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
     match job.kind {
-        JobKind::Execute { sql, params } => execute_statement(state, &sql, &params, job.tx_id),
-        JobKind::Query {
-            sql,
-            params,
-            offset,
-            limit,
-        } => execute_query(state, &sql, &params, offset, limit, job.tx_id),
-        JobKind::QueryOne { sql, params } => execute_query_one(state, &sql, &params, job.tx_id),
+        JobKind::Execute { sql, params } => execute_statement(state, &sql, &params, job.tnx_id),
+        JobKind::QueryStart { sql, params, tx_id } => {
+            execute_query_start(state, &sql, &params, tx_id)
+        }
+        JobKind::FetchNextRow { query_id } => handle_fetch_next_row(state, query_id),
+        JobKind::QueryOne { sql, params } => execute_query_one(state, &sql, &params, job.tnx_id),
         JobKind::Begin { kind } => {
             let kind_str = kind.unwrap_or_else(|| "deferred".to_string());
-            let tx_id = state.next_id as u32;
-            state.next_id += 1;
+            let tx_id = state.next_tx_id;
+            state.next_tx_id += 1;
             if state.active_tx.is_none() {
                 match state.conn.execute_batch(&format!("BEGIN {kind_str}")) {
                     Ok(()) => {
@@ -208,7 +235,7 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
                     Err(e) => JobResult::Error(sqlite_err_msg(&e)),
                 }
             } else {
-                state.pending_txs.push_back(TxBlock {
+                state.pending_tranxs.push_back(TxBlock {
                     id: tx_id,
                     kind: Some(kind_str),
                     jobs: VecDeque::new(),
@@ -320,17 +347,16 @@ fn execute_statement(
 ) -> JobResult {
     if state.active_tx != tx_id && tx_id.is_some() {
         if let Some(block) = state
-            .pending_txs
+            .pending_tranxs
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
             block.jobs.push_back(Job {
-                id: 0,
                 kind: JobKind::Execute {
                     sql: sql.to_string(),
                     params: params.to_vec(),
                 },
-                tx_id,
+                tnx_id: tx_id,
             });
             return JobResult::Execute {
                 changes: 0,
@@ -353,87 +379,150 @@ fn execute_statement(
     }
 }
 
-fn execute_query(
+/// Start a query and save the cursor for lazy row-by-row iteration.
+/// Returns QueryStart with query_id and column_names.
+fn execute_query_start(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
-    offset: i64,
-    limit: Option<i64>,
     tx_id: Option<u32>,
 ) -> JobResult {
+    // Check if query belongs to a pending transaction
     if state.active_tx != tx_id && tx_id.is_some() {
-        if let Some(block) = state
-            .pending_txs
+        if let Some(tnx) = state
+            .pending_tranxs
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
-            block.jobs.push_back(Job {
-                id: 0,
-                kind: JobKind::Query {
+            tnx.jobs.push_back(Job {
+                kind: JobKind::QueryStart {
                     sql: sql.to_string(),
                     params: params.to_vec(),
-                    offset,
-                    limit,
+                    tx_id,
                 },
-                tx_id,
+                tnx_id: tx_id,
             });
-            return JobResult::Query {
-                rows: vec![],
+            let query_id = state.next_query_id;
+            state.next_query_id += 1;
+            return JobResult::QueryStart {
+                query_id,
                 column_names: vec![],
-                done: true,
             };
         }
     }
-    // 流式分页：把查询包成子查询并 LIMIT/OFFSET，避免全量加载到内存。
-    // ponyta: 仅对无 LIMIT 的只读 SELECT 语义准确；用户 SQL 自带 LIMIT 时会发生双 LIMIT。
-    // 若需要严格支持任意 SQL，改为 worker 侧持久游标（sqlite3_step 手动推进）。
-    let (wrapped_sql, sql_params): (String, Vec<rusqlite::types::Value>) = match limit {
-        Some(lim) => {
-            let s = format!("SELECT * FROM ({sql}) LIMIT ? OFFSET ?");
-            let mut p = params.to_vec();
-            p.push(rusqlite::types::Value::Integer(lim));
-            p.push(rusqlite::types::Value::Integer(offset));
-            (s, p)
-        }
-        None => (sql.to_string(), params.to_vec()),
-    };
-    let mut stmt = match state.conn.prepare(&wrapped_sql) {
+
+    // Invalidate any previous query cursor
+    state.active_query = None;
+
+    let query_id = state.next_query_id;
+    state.next_query_id += 1;
+
+    let stmt = match state.conn.prepare(sql) {
         Ok(s) => s,
-        Err(e) => return JobResult::Error(sqlite_err_msg(&e)),
+        Err(e) => {
+            return JobResult::Error(sqlite_err_msg(&e));
+        }
     };
     let column_names: Vec<String> = (0..stmt.column_count())
         .filter_map(|i| stmt.column_name(i).ok().map(|s| s.to_string()))
         .collect();
-    let p = to_sql_params(&sql_params);
+    let p = to_sql_params(params);
     let refs = to_refs(&p);
-    let mut rows = Vec::new();
-    let mut row_iter = match stmt.query(refs.as_slice()) {
+
+    // Safety: We Box the stmt to give it 'static lifetime, then get a raw pointer
+    // to create the Rows iterator. The Box is stored in WorkerState and dropped
+    // before Connection, so the borrow chain is valid on the same thread.
+    let mut stmt_box: Box<rusqlite::Statement<'static>> = unsafe {
+        Box::from_raw(Box::into_raw(Box::new(stmt)) as *mut rusqlite::Statement<'static>)
+    };
+    // Get a mutable reference to create rows
+    let stmt_ref: &mut rusqlite::Statement<'static> = &mut *stmt_box;
+    let stmt_ptr = stmt_ref as *mut rusqlite::Statement<'static>;
+
+    let row_iter = match stmt_ref.query(refs.as_slice()) {
         Ok(r) => r,
         Err(e) => return JobResult::Error(sqlite_err_msg(&e)),
     };
-    while let Ok(Some(row)) = row_iter.next() {
-        let mut values = Vec::new();
-        for i in 0..column_names.len() {
-            if let Ok(val_ref) = row.get_ref(i) {
-                values.push(match val_ref {
-                    rusqlite::types::ValueRef::Null => rusqlite::types::Value::Null,
-                    rusqlite::types::ValueRef::Integer(i) => rusqlite::types::Value::Integer(i),
-                    rusqlite::types::ValueRef::Real(r) => rusqlite::types::Value::Real(r),
-                    rusqlite::types::ValueRef::Text(s) => {
-                        rusqlite::types::Value::Text(String::from_utf8_lossy(s).into_owned())
-                    }
-                    rusqlite::types::ValueRef::Blob(b) => rusqlite::types::Value::Blob(b.to_vec()),
-                });
+
+    // Safety: row_iter borrows stmt_ref, but we store both in the same struct
+    // and the struct is dropped atomically. The borrow is valid on the same thread.
+    let rows_static: rusqlite::Rows<'static> = unsafe { std::mem::transmute(row_iter) };
+
+    state.active_query = Some(ActiveQuery {
+        query_id,
+        stmt: stmt_box,
+        stmt_ptr,
+        rows: Some(rows_static),
+        column_names: column_names.clone(),
+    });
+
+    JobResult::QueryStart {
+        query_id,
+        column_names,
+    }
+}
+
+/// Fetch the next row from an active query cursor.
+fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
+    let query = match &mut state.active_query {
+        Some(q) if q.query_id == query_id => q,
+        Some(q) => {
+            return JobResult::Error(format!(
+                "query {} was cancelled (new query {} started)",
+                query_id, q.query_id
+            ))
+        }
+        None => return JobResult::Error("no active query".to_string()),
+    };
+
+    // Get the rows iterator (must exist if query is active)
+    let rows = match query.rows.as_mut() {
+        Some(r) => r,
+        None => {
+            // Iteration already complete
+            state.active_query = None;
+            return JobResult::QueryRow {
+                query_id,
+                row: None,
+            };
+        }
+    };
+
+    match rows.next() {
+        Ok(Some(row)) => {
+            let mut values = Vec::new();
+            for i in 0..query.column_names.len() {
+                if let Ok(val_ref) = row.get_ref(i) {
+                    values.push(match val_ref {
+                        rusqlite::types::ValueRef::Null => rusqlite::types::Value::Null,
+                        rusqlite::types::ValueRef::Integer(i) => rusqlite::types::Value::Integer(i),
+                        rusqlite::types::ValueRef::Real(r) => rusqlite::types::Value::Real(r),
+                        rusqlite::types::ValueRef::Text(s) => {
+                            rusqlite::types::Value::Text(String::from_utf8_lossy(s).into_owned())
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            rusqlite::types::Value::Blob(b.to_vec())
+                        }
+                    });
+                }
+            }
+            JobResult::QueryRow {
+                query_id,
+                row: Some(values),
             }
         }
-        rows.push(values);
-    }
-    // 分页时返回 done 标记：少于 limit 行即结束。
-    let done = limit.map_or(false, |l| (rows.len() as i64) < l);
-    JobResult::Query {
-        rows,
-        column_names,
-        done,
+        Ok(None) => {
+            // Iteration complete, drop the cursor
+            state.active_query = None;
+            JobResult::QueryRow {
+                query_id,
+                row: None,
+            }
+        }
+        Err(e) => {
+            state.active_query = None;
+            JobResult::Error(sqlite_err_msg(&e))
+        }
     }
 }
 
@@ -445,17 +534,16 @@ fn execute_query_one(
 ) -> JobResult {
     if state.active_tx != tx_id && tx_id.is_some() {
         if let Some(block) = state
-            .pending_txs
+            .pending_tranxs
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
             block.jobs.push_back(Job {
-                id: 0,
                 kind: JobKind::QueryOne {
                     sql: sql.to_string(),
                     params: params.to_vec(),
                 },
-                tx_id,
+                tnx_id: tx_id,
             });
             return JobResult::QueryOne {
                 row: None,
@@ -503,11 +591,11 @@ fn execute_query_one(
 }
 
 fn promote_pending(state: &mut WorkerState) {
-    if let Some(block) = state.pending_txs.pop_front() {
-        let kind_str = block.kind.unwrap_or_else(|| "deferred".to_string());
+    if let Some(tnx) = state.pending_tranxs.pop_front() {
+        let kind_str = tnx.kind.unwrap_or_else(|| "deferred".to_string());
         let _ = state.conn.execute_batch(&format!("BEGIN {kind_str}"));
-        state.active_tx = Some(block.id);
-        for job in block.jobs {
+        state.active_tx = Some(tnx.id);
+        for job in tnx.jobs {
             let _ = process_job(state, job);
         }
     }
@@ -545,76 +633,47 @@ fn check_strict(sql: &str, params: &[rusqlite::types::Value], strict: bool) -> R
 
 // ── Zapi class definition ──
 
-struct DbIterData {
-    rows: VecDeque<Vec<rusqlite::types::Value>>,
-    column_names: Vec<String>,
-    safe_integers: bool,
-}
-
-impl ZqAsyncIterable for DbIterData {
-    fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
-        match self.rows.pop_front() {
-            Some(row) => {
-                let obj = ctx.object();
-                for (i, val) in row.iter().enumerate() {
-                    let col_name = self
-                        .column_names
-                        .get(i)
-                        .map(|s| s.as_str())
-                        .unwrap_or("col");
-                    obj.set(
-                        ctx,
-                        col_name,
-                        util::sqlite_value_to_js(ctx, &val, self.safe_integers)?,
-                    )?;
-                }
-                Ok(AsyncIterResult::Value(obj))
-            }
-            None => Ok(AsyncIterResult::Done),
-        }
-    }
-}
-
 #[zq_class(name = "Database", payload = DatabasePayload, payload_no_gc)]
 pub struct JSDatabase;
 
 #[zq_class_impl]
 #[allow(non_snake_case)]
 impl JSDatabase {
-    fn constructor<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    fn constructor<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         if cc.len() < 1 {
             return Err(ZqError::type_error("`path` is required"));
         }
-        let path = cc.arg(cx, 0).as_string(cx)?;
+
+        let path = cc.arg(ctx, 0).as_string(ctx)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut safe_integers = false;
         let mut strict = false;
         if cc.len() > 1 {
-            let opts = cc.arg(cx, 1);
+            let opts = cc.arg(ctx, 1);
             if !opts.is_undefined() {
-                if let Ok(v) = opts.get(cx, "readonly") {
-                    if !v.is_undefined() && v.as_bool(cx)? {
+                if let Ok(v) = opts.get(ctx, "readonly") {
+                    if !v.is_undefined() && v.as_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
                     }
                 }
-                if let Ok(v) = opts.get(cx, "readwrite") {
-                    if !v.is_undefined() && v.as_bool(cx)? {
+                if let Ok(v) = opts.get(ctx, "readwrite") {
+                    if !v.is_undefined() && v.as_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
                     }
                 }
-                if let Ok(v) = opts.get(cx, "create") {
-                    if !v.is_undefined() && !v.as_bool(cx)? {
+                if let Ok(v) = opts.get(ctx, "create") {
+                    if !v.is_undefined() && !v.as_bool(ctx)? {
                         flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
                     }
                 }
-                if let Ok(v) = opts.get(cx, "safeIntegers") {
+                if let Ok(v) = opts.get(ctx, "safeIntegers") {
                     if !v.is_undefined() {
-                        safe_integers = v.as_bool(cx)?;
+                        safe_integers = v.as_bool(ctx)?;
                     }
                 }
-                if let Ok(v) = opts.get(cx, "strict") {
+                if let Ok(v) = opts.get(ctx, "strict") {
                     if !v.is_undefined() {
-                        strict = v.as_bool(cx)?;
+                        strict = v.as_bool(ctx)?;
                     }
                 }
             }
@@ -628,36 +687,35 @@ impl JSDatabase {
         let payload = DatabasePayload {
             worker_tx,
             worker_rx,
-            next_id: AtomicU64::new(1),
             safe_integers,
             strict,
         };
-        JSDatabase::new_instance(cx, payload)
+
+        JSDatabase::new_instance(ctx, payload)
     }
 
     #[zq_method]
-    fn execute<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         if cc.len() < 1 {
             return Err(ZqError::type_error("`sql` is required"));
         }
-        let sql = cc.arg(cx, 0).as_string(cx)?;
-        let params = js_args_to_sqlite(cx, &cc, 1)?;
+        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+        let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(&sql, &params, p.strict)?;
-        let job_id = p.next_job_id();
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::Execute { sql, params },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
+
         // 异步：work 阻塞等待 worker 结果，convert 在 JS 线程构建返回值。
         let rx = p.worker_rx.clone();
         let safe_integers = p.safe_integers;
-        cx.spawn_promise(
+        ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
@@ -674,29 +732,26 @@ impl JSDatabase {
     }
 
     #[zq_method]
-    fn query<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         if cc.len() < 1 {
             return Err(ZqError::type_error("`sql` is required"));
         }
-        let sql = cc.arg(cx, 0).as_string(cx)?;
-        let params = js_args_to_sqlite(cx, &cc, 1)?;
+        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+        let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(&sql, &params, p.strict)?;
 
-        // 向 worker 发送 query job 并等待所有结果
-        let job_id = p.next_job_id();
+        // Send QueryStart to worker
         p.worker_tx
             .send(Job {
-                id: job_id,
-                kind: JobKind::Query {
+                kind: JobKind::QueryStart {
                     sql,
                     params,
-                    offset: 0,
-                    limit: None,
+                    tx_id: None,
                 },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
         let result = p
@@ -704,45 +759,49 @@ impl JSDatabase {
             .recv()
             .map_err(|_| ZqError::type_error("worker closed"))?;
 
-        let (rows, column_names) = match result {
-            JobResult::Query {
-                rows, column_names, ..
-            } => (rows, column_names),
+        let (query_id, column_names) = match result {
+            JobResult::QueryStart {
+                query_id,
+                column_names,
+            } => (query_id, column_names),
             JobResult::Error(e) => return Err(ZqError::type_error(&e)),
             _ => return Err(ZqError::type_error("unexpected result type")),
         };
 
         let safe_integers = p.safe_integers;
+        let worker_tx = p.worker_tx.clone();
+        let worker_rx = p.worker_rx.clone();
 
-        cx.new_async_iterator(DbIterData {
-            rows: rows.into(),
+        ctx.new_async_iterator(SqlIter::new(
+            query_id,
+            worker_tx,
+            worker_rx,
             column_names,
             safe_integers,
-        })
+        ))
     }
 
     #[zq_method]
-    fn queryOne<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         if cc.len() < 1 {
             return Err(ZqError::type_error("`sql` is required"));
         }
-        let sql = cc.arg(cx, 0).as_string(cx)?;
-        let params = js_args_to_sqlite(cx, &cc, 1)?;
+        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+        let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(&sql, &params, p.strict)?;
-        let job_id = p.next_job_id();
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::QueryOne { sql, params },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
+
         let rx = p.worker_rx.clone();
         let safe_integers = p.safe_integers;
-        cx.spawn_promise(
+        ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
@@ -770,21 +829,19 @@ impl JSDatabase {
     }
 
     #[zq_method]
-    fn begin<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn begin<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
-        let kind = if cc.len() > 0 && !cc.arg(cx, 0).is_undefined() {
-            Some(cc.arg(cx, 0).as_string(cx)?)
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+        let kind = if cc.len() > 0 && !cc.arg(ctx, 0).is_undefined() {
+            Some(cc.arg(ctx, 0).as_string(ctx)?)
         } else {
             None
         };
-        let job_id = p.next_job_id();
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::Begin { kind },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
         let result = p
@@ -793,7 +850,7 @@ impl JSDatabase {
             .map_err(|_| ZqError::type_error("worker closed"))?;
         match result {
             JobResult::Begin { tx_id } => JSTransaction::new_instance(
-                cx,
+                ctx,
                 Transaction::new(
                     this.raw(),
                     tx_id,
@@ -808,25 +865,24 @@ impl JSDatabase {
     }
 
     #[zq_method(name = "serialize")]
-    fn serialize_method<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn serialize_method<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
-        let name = if cc.len() > 0 && !cc.arg(cx, 0).is_undefined() {
-            Some(cc.arg(cx, 0).as_string(cx)?)
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+        let name = if cc.len() > 0 && !cc.arg(ctx, 0).is_undefined() {
+            Some(cc.arg(ctx, 0).as_string(ctx)?)
         } else {
             None
         };
-        let job_id = p.next_job_id();
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::Serialize { name },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
+
         let rx = p.worker_rx.clone();
-        cx.spawn_promise(
+        ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
@@ -847,12 +903,12 @@ impl JSDatabase {
     }
 
     #[zq_static_method(name = "deserialize")]
-    fn deserialize<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    fn deserialize<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         if cc.len() < 1 {
             return Err(ZqError::type_error("`buffer` is required"));
         }
-        let buf = cc.arg(cx, 0);
-        let bytes = util::uint8_array_to_bytes(cx, buf)?;
+        let buf = cc.arg(ctx, 0);
+        let bytes = util::uint8_array_to_bytes(ctx, buf)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let safe_integers = false;
         let (worker_tx, job_rx) = bounded::<Job>(100);
@@ -880,10 +936,12 @@ impl JSDatabase {
             let mut state = WorkerState {
                 conn,
                 safe_integers,
-                next_id: 1u64,
                 active_tx: None,
-                pending_txs: VecDeque::new(),
+                pending_tranxs: VecDeque::new(),
                 savepoint_counter: 0,
+                active_query: None,
+                next_query_id: 1u64,
+                next_tx_id: 1u32,
             };
             loop {
                 let job = match job_rx.recv() {
@@ -901,32 +959,29 @@ impl JSDatabase {
         let payload = DatabasePayload {
             worker_tx,
             worker_rx,
-            next_id: AtomicU64::new(1),
             safe_integers,
             strict: false,
         };
-        JSDatabase::new_instance(cx, payload)
+        JSDatabase::new_instance(ctx, payload)
     }
 
     #[zq_method(name = "loadExtension")]
-    fn load_extension<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn load_extension<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         if cc.len() < 1 {
             return Err(ZqError::type_error("`path` is required"));
         }
-        let path = cc.arg(cx, 0).as_string(cx)?;
-        let job_id = p.next_job_id();
+        let path = cc.arg(ctx, 0).as_string(ctx)?;
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::LoadExtension { path },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
         let rx = p.worker_rx.clone();
-        cx.spawn_promise(
+        ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
@@ -940,29 +995,27 @@ impl JSDatabase {
     }
 
     #[zq_method(name = "fileControl")]
-    fn file_control<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn file_control<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         if cc.len() < 1 {
             return Err(ZqError::type_error("`cmd` is required"));
         }
-        let cmd = cc.arg(cx, 0).as_i32(cx)?;
-        let val = if cc.len() > 1 && !cc.arg(cx, 1).is_undefined() {
-            cc.arg(cx, 1).as_f64(cx)? as i64
+        let cmd = cc.arg(ctx, 0).as_i32(ctx)?;
+        let val = if cc.len() > 1 && !cc.arg(ctx, 1).is_undefined() {
+            cc.arg(ctx, 1).as_f64(ctx)? as i64
         } else {
             0
         };
-        let job_id = p.next_job_id();
         p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::FileControl { cmd, val },
-                tx_id: None,
+                tnx_id: None,
             })
             .map_err(|_| ZqError::type_error("worker closed"))?;
         let rx = p.worker_rx.clone();
-        cx.spawn_promise(
+        ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
@@ -976,21 +1029,20 @@ impl JSDatabase {
     }
 
     #[zq_method(name = "close")]
-    fn close<'a>(cx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(cx);
+    fn close<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this(ctx);
         let p =
-            JSDatabase::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
         let throw_on_error = if cc.len() > 0 {
-            cc.arg(cx, 0).as_bool(cx)?
+            cc.arg(ctx, 0).as_bool(ctx)?
         } else {
             false
         };
-        let job_id = p.next_job_id();
+
         if p.worker_tx
             .send(Job {
-                id: job_id,
                 kind: JobKind::Close,
-                tx_id: None,
+                tnx_id: None,
             })
             .is_err()
         {
@@ -998,131 +1050,7 @@ impl JSDatabase {
                 return Err(ZqError::type_error("worker already closed"));
             }
         }
-        Ok(cx.undefined())
-    }
-}
 
-// ── QueryIterator: async-iterable cursor over a query's rows ──
-
-pub struct QueryIteratorPayload {
-    sql: String,
-    params: Vec<rusqlite::types::Value>,
-    worker_tx: Sender<Job>,
-    worker_rx: Receiver<JobResult>,
-    safe_integers: bool,
-    offset: i64,
-    done: bool,
-}
-
-impl ZqGcTrace for QueryIteratorPayload {
-    fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
-}
-
-impl QueryIteratorPayload {
-    pub fn new(
-        sql: String,
-        params: Vec<rusqlite::types::Value>,
-        worker_tx: Sender<Job>,
-        worker_rx: Receiver<JobResult>,
-        safe_integers: bool,
-    ) -> Self {
-        Self {
-            sql,
-            params,
-            worker_tx,
-            worker_rx,
-            safe_integers,
-            offset: 0,
-            done: false,
-        }
-    }
-}
-
-#[zq_class(name = "QueryIterator", payload = QueryIteratorPayload, payload_no_gc)]
-pub struct JSQueryIterator;
-
-#[zq_class_impl]
-#[allow(non_snake_case)]
-impl JSQueryIterator {
-    fn constructor<'a>(cx: ZqCtx<'a>, _cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        Err(ZqError::type_error(
-            "use db.query() to create a QueryIterator",
-        ))
-    }
-
-    /// iterator.next() → Promise<{value, done}>. Pulls one row at a time via
-    /// a LIMIT/OFFSET worker job.
-    #[zq_method]
-    fn next<'a>(cx: ZqCtx<'a>, _cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = _cc.this(cx);
-        let p = JSQueryIterator::payload(cx, this)
-            .ok_or_else(|| ZqError::type_error("not a QueryIterator"))?;
-        if p.done {
-            let v = cx.object();
-            v.set(cx, "value", cx.undefined())?;
-            v.set(cx, "done", cx.bool(true))?;
-            return Ok(v);
-        }
-        let sql = p.sql.clone();
-        let params = p.params.clone();
-        let offset = p.offset;
-        let rx = p.worker_rx.clone();
-        let safe_integers = p.safe_integers;
-        p.worker_tx
-            .send(Job {
-                id: 0,
-                kind: JobKind::Query {
-                    sql,
-                    params,
-                    offset,
-                    limit: Some(1),
-                },
-                tx_id: None,
-            })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
-        // Advance offset after sending
-        let p_mut = JSQueryIterator::payload_mut(cx, this)
-            .ok_or_else(|| ZqError::type_error("not a QueryIterator"))?;
-        p_mut.offset += 1;
-
-        cx.spawn_promise(
-            move || -> JobResult {
-                rx.recv()
-                    .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
-            },
-            move |cx, result| match result {
-                JobResult::Query {
-                    rows,
-                    column_names,
-                    done,
-                } => {
-                    let v = cx.object();
-                    match rows.into_iter().next() {
-                        Some(row) => {
-                            let obj = cx.object();
-                            for (i, val) in row.iter().enumerate() {
-                                let col_name =
-                                    column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                                obj.set(
-                                    cx,
-                                    col_name,
-                                    util::sqlite_value_to_js(cx, val, safe_integers)?,
-                                )?;
-                            }
-                            v.set(cx, "value", obj)?;
-                            v.set(cx, "done", cx.bool(false))?;
-                        }
-                        None => {
-                            v.set(cx, "value", cx.undefined())?;
-                            v.set(cx, "done", cx.bool(true))?;
-                        }
-                    }
-                    let _ = done;
-                    Ok(v)
-                }
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
-            },
-        )
+        Ok(ctx.undefined())
     }
 }

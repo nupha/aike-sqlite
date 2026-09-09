@@ -116,28 +116,6 @@ pub fn sqlite_value_to_js<'a>(
     }
 }
 
-/// Convert a rusqlite Row to a JS object with named properties.
-pub fn sqlite_row_to_js<'a>(
-    cx: ZqCtx<'a>,
-    stmt: &rusqlite::Statement<'_>,
-    row: &rusqlite::Row<'_>,
-    safe_integers: bool,
-) -> Result<ZqValue<'a>, ZqError> {
-    let obj = cx.object();
-    let column_count = stmt.column_count();
-    for i in 0..column_count {
-        let col_name = stmt
-            .column_name(i)
-            .map_err(|e| ZqError::type_error(&e.to_string()))?;
-        let val: rusqlite::types::Value = row
-            .get(i)
-            .map_err(|e| ZqError::type_error(&e.to_string()))?;
-        let js_val = sqlite_value_to_js(cx, &val, safe_integers)?;
-        obj.set(cx, col_name, js_val)?;
-    }
-    Ok(obj)
-}
-
 // ── Helper functions for type checking ──
 
 /// Check if a JS value is a Uint8Array.
@@ -168,23 +146,6 @@ fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     }
     let name_str = name.as_string(cx)?;
     Ok(name_str == "BigInt")
-}
-
-/// Check if val is an instance of constructor.
-fn is_instance_of(
-    cx: ZqCtx<'_>,
-    val: ZqValue<'_>,
-    constructor: ZqValue<'_>,
-) -> Result<bool, ZqError> {
-    // Use instanceof operator
-    let result = cx.call_function(
-        cx.get_global("Function")?
-            .get(cx, "prototype")?
-            .get(cx, "isPrototypeOf")?,
-        constructor,
-        &[val],
-    )?;
-    result.as_bool(cx)
 }
 
 /// Convert Uint8Array to Vec<u8>.

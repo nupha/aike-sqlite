@@ -59,10 +59,3 @@ export class Savepoint {
   rollback(): Promise<void>;
   release(): Promise<void>;
 }
-
-export class QueryIterator {
-  next(): Promise<{
-    value: Record<string, unknown> | undefined;
-    done: boolean;
-  }>;
-}

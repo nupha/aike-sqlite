@@ -3,7 +3,7 @@
 
 //! Transaction class (run/query on an open block, commit/rollback)
 
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 use zuqe_zapi::*;
@@ -11,10 +11,11 @@ use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method};
 
 use crate::{
     database::{Job, JobKind, JobResult},
+    iter::SqlIter,
     util::{self, build_changes, js_args_to_sqlite, sqlite_error_to_zq},
 };
 
-pub struct TransactionInner {
+struct TnxInner {
     db_raw: u64,
     tx_id: u32,
     worker_tx: Sender<Job>,
@@ -23,7 +24,7 @@ pub struct TransactionInner {
 }
 
 pub struct Transaction {
-    inner: Arc<TransactionInner>,
+    inner: Arc<TnxInner>,
 }
 
 impl Transaction {
@@ -35,7 +36,7 @@ impl Transaction {
         safe_integers: bool,
     ) -> Self {
         Self {
-            inner: Arc::new(TransactionInner {
+            inner: Arc::new(TnxInner {
                 db_raw,
                 tx_id,
                 worker_tx,
@@ -48,36 +49,6 @@ impl Transaction {
 
 impl ZqGcTrace for Transaction {
     fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
-}
-
-struct TxIterData {
-    rows: VecDeque<Vec<rusqlite::types::Value>>,
-    column_names: Vec<String>,
-    safe_integers: bool,
-}
-
-impl ZqAsyncIterable for TxIterData {
-    fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
-        match self.rows.pop_front() {
-            Some(row) => {
-                let obj = ctx.object();
-                for (i, val) in row.iter().enumerate() {
-                    let col_name = self
-                        .column_names
-                        .get(i)
-                        .map(|s| s.as_str())
-                        .unwrap_or("col");
-                    obj.set(
-                        ctx,
-                        col_name,
-                        util::sqlite_value_to_js(ctx, &val, self.safe_integers)?,
-                    )?;
-                }
-                Ok(AsyncIterResult::Value(obj))
-            }
-            None => Ok(AsyncIterResult::Done),
-        }
-    }
 }
 
 #[zq_class(name = "Transaction", payload = Transaction)]
@@ -106,9 +77,8 @@ impl JSTransaction {
         let params = js_args_to_sqlite(cx, &cc, 1)?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::Execute { sql, params },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -147,16 +117,14 @@ impl JSTransaction {
         let sql = cc.arg(cx, 0).as_string(cx)?;
         let params = js_args_to_sqlite(cx, &cc, 1)?;
 
-        // 向 worker 发送 query job 并等待所有结果
+        // Send QueryStart to worker
         let job = Job {
-            id: 0,
-            kind: JobKind::Query {
+            kind: JobKind::QueryStart {
                 sql,
                 params,
-                offset: 0,
-                limit: None,
+                tx_id: Some(p.inner.tx_id),
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
         p.inner
             .worker_tx
@@ -168,21 +136,26 @@ impl JSTransaction {
             .recv()
             .map_err(|_| ZqError::type_error("worker closed"))?;
 
-        let (rows, column_names) = match result {
-            JobResult::Query {
-                rows, column_names, ..
-            } => (rows, column_names),
+        let (query_id, column_names) = match result {
+            JobResult::QueryStart {
+                query_id,
+                column_names,
+            } => (query_id, column_names),
             JobResult::Error(e) => return Err(ZqError::type_error(&e)),
             _ => return Err(ZqError::type_error("unexpected result type")),
         };
 
         let safe_integers = p.inner.safe_integers;
+        let worker_tx = p.inner.worker_tx.clone();
+        let worker_rx = p.inner.worker_rx.clone();
 
-        cx.new_async_iterator(TxIterData {
-            rows: rows.into(),
+        cx.new_async_iterator(SqlIter::new(
+            query_id,
+            worker_tx,
+            worker_rx,
             column_names,
             safe_integers,
-        })
+        ))
     }
 
     #[zq_method]
@@ -199,9 +172,8 @@ impl JSTransaction {
         let params = js_args_to_sqlite(cx, &cc, 1)?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::QueryOne { sql, params },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -245,11 +217,10 @@ impl JSTransaction {
             .ok_or_else(|| ZqError::type_error("not a Transaction"))?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::Commit {
                 tx_id: p.inner.tx_id,
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -278,11 +249,10 @@ impl JSTransaction {
             .ok_or_else(|| ZqError::type_error("not a Transaction"))?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::Rollback {
                 tx_id: p.inner.tx_id,
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -313,11 +283,10 @@ impl JSTransaction {
         let savepoint_name = format!("sp_{}", p.inner.tx_id);
 
         let job = Job {
-            id: 0,
             kind: JobKind::Savepoint {
                 name: savepoint_name.clone(),
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -397,11 +366,10 @@ impl JSSavepoint {
             JSSavepoint::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Savepoint"))?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::RollbackToSavepoint {
                 name: p.inner.name.clone(),
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner
@@ -430,11 +398,10 @@ impl JSSavepoint {
             JSSavepoint::payload(cx, this).ok_or_else(|| ZqError::type_error("not a Savepoint"))?;
 
         let job = Job {
-            id: 0,
             kind: JobKind::ReleaseSavepoint {
                 name: p.inner.name.clone(),
             },
-            tx_id: Some(p.inner.tx_id),
+            tnx_id: Some(p.inner.tx_id),
         };
 
         p.inner

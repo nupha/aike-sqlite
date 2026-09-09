@@ -1,7 +1,5 @@
-//! aike_sqlite — a zuqe native extension (zapi cdylib), module `sqlite`.
-//!
-//! High-performance SQLite module for aike as a Zapi native extension.
-//! Provides SQLite3 access from JS/TS scripts with async-only operations.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
 
 mod database;
 mod tx;
@@ -9,5 +7,5 @@ mod util;
 
 use zuqe_zapi_macros::zq_module;
 
-#[zq_module(name = "sqlite", exports = [database::ZqDatabase, tx::ZqTransaction, tx::ZqSavepoint])]
+#[zq_module(name = "sqlite", exports = [database::JSDatabase, database::JSQueryIterator, tx::JSTransaction, tx::JSSavepoint])]
 fn module_init() {}

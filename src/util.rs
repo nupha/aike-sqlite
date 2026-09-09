@@ -1,12 +1,10 @@
-//! Value conversion helpers (JS ↔ SQLite types)
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
 
 use zuqe_zapi::*;
 
 /// Convert a JS value to a rusqlite Value for binding.
-pub fn js_to_sqlite_value<'a>(
-    cx: &ZqCtx<'a>,
-    val: ZqValue<'a>,
-) -> Result<rusqlite::types::Value, ZqError> {
+pub fn js_to_sqlite_value(cx: ZqCtx, val: ZqValue) -> Result<rusqlite::types::Value, ZqError> {
     match val.type_of(cx)? {
         ZqType::Null | ZqType::Undefined => Ok(rusqlite::types::Value::Null),
         ZqType::Bool => Ok(rusqlite::types::Value::Integer(val.as_bool(cx)? as i64)),
@@ -42,7 +40,7 @@ pub fn js_to_sqlite_value<'a>(
 
 /// Convert multiple JS arguments to SQLite values for binding.
 pub fn js_args_to_sqlite<'a>(
-    cx: &ZqCtx<'a>,
+    cx: ZqCtx<'a>,
     cc: &ZqCallInfo<'a>,
     start_idx: usize,
 ) -> Result<Vec<rusqlite::types::Value>, ZqError> {
@@ -54,9 +52,47 @@ pub fn js_args_to_sqlite<'a>(
     Ok(values)
 }
 
+/// Convert a rusqlite error into a message that preserves the SQLite result
+/// code, e.g. `"code=19; UNIQUE constraint failed: t.id"`. The code prefix lets
+/// `sqlite_error_to_zq` recover it on the JS side.
+pub fn sqlite_err_msg(e: &rusqlite::Error) -> String {
+    match e.sqlite_error_code() {
+        Some(code) => {
+            let n = code as i32;
+            format!("code={n}; {e}")
+        }
+        None => e.to_string(),
+    }
+}
+
+/// Recover a `ZqError` from a worker error message. If it carries a `code=N`
+/// prefix, map SQLite result codes to the closest zq status:
+///   25 (SQLITE_RANGE) / 19 (SQLITE_CONSTRAINT) / 8 (READONLY) / 21 (MISUSE) → RangeError
+///   everything else → TypeError (agrees with the `type_error`-based field).
+/// The full original message (including the `code=N;` prefix) is preserved so
+/// SQLite codes stay visible to the caller.
+pub fn sqlite_error_to_zq(msg: String) -> ZqError {
+    if let Some(rest) = msg.strip_prefix("code=") {
+        if let Some((code_str, _)) = rest.split_once(';') {
+            if let Ok(code) = code_str.trim().parse::<i32>() {
+                match code {
+                    25 | 19 | 8 | 21 => ZqError::range_error(&msg),
+                    _ => ZqError::type_error(&msg),
+                }
+            } else {
+                ZqError::type_error(&msg)
+            }
+        } else {
+            ZqError::type_error(&msg)
+        }
+    } else {
+        ZqError::type_error(&msg)
+    }
+}
+
 /// Convert a rusqlite Value to a JS value.
 pub fn sqlite_value_to_js<'a>(
-    cx: &ZqCtx<'a>,
+    cx: ZqCtx<'a>,
     val: &rusqlite::types::Value,
     safe_integers: bool,
 ) -> Result<ZqValue<'a>, ZqError> {
@@ -72,9 +108,7 @@ pub fn sqlite_value_to_js<'a>(
             }
         }
         rusqlite::types::Value::Real(n) => Ok(cx.number(*n)),
-        rusqlite::types::Value::Text(s) => {
-            Ok(cx.string(s))
-        }
+        rusqlite::types::Value::Text(s) => Ok(cx.string(s)),
         rusqlite::types::Value::Blob(b) => {
             let arr = bytes_to_uint8_array(cx, b)?;
             Ok(arr)
@@ -84,7 +118,7 @@ pub fn sqlite_value_to_js<'a>(
 
 /// Convert a rusqlite Row to a JS object with named properties.
 pub fn sqlite_row_to_js<'a>(
-    cx: &ZqCtx<'a>,
+    cx: ZqCtx<'a>,
     stmt: &rusqlite::Statement<'_>,
     row: &rusqlite::Row<'_>,
     safe_integers: bool,
@@ -92,9 +126,11 @@ pub fn sqlite_row_to_js<'a>(
     let obj = cx.object();
     let column_count = stmt.column_count();
     for i in 0..column_count {
-        let col_name = stmt.column_name(i)
+        let col_name = stmt
+            .column_name(i)
             .map_err(|e| ZqError::type_error(&e.to_string()))?;
-        let val: rusqlite::types::Value = row.get(i)
+        let val: rusqlite::types::Value = row
+            .get(i)
             .map_err(|e| ZqError::type_error(&e.to_string()))?;
         let js_val = sqlite_value_to_js(cx, &val, safe_integers)?;
         obj.set(cx, col_name, js_val)?;
@@ -105,7 +141,7 @@ pub fn sqlite_row_to_js<'a>(
 // ── Helper functions for type checking ──
 
 /// Check if a JS value is a Uint8Array.
-fn is_uint8_array(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
+fn is_uint8_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     // Check constructor name
     let constructor = val.get(cx, "constructor")?;
     if constructor.is_undefined() {
@@ -120,7 +156,7 @@ fn is_uint8_array(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
 }
 
 /// Check if a JS value is a BigInt.
-fn is_bigint(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
+fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     // Check constructor name
     let constructor = val.get(cx, "constructor")?;
     if constructor.is_undefined() {
@@ -135,10 +171,16 @@ fn is_bigint(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
 }
 
 /// Check if val is an instance of constructor.
-fn is_instance_of(cx: &ZqCtx<'_>, val: ZqValue<'_>, constructor: ZqValue<'_>) -> Result<bool, ZqError> {
+fn is_instance_of(
+    cx: ZqCtx<'_>,
+    val: ZqValue<'_>,
+    constructor: ZqValue<'_>,
+) -> Result<bool, ZqError> {
     // Use instanceof operator
     let result = cx.call_function(
-        cx.get_global("Function")?.get(cx, "prototype")?.get(cx, "isPrototypeOf")?,
+        cx.get_global("Function")?
+            .get(cx, "prototype")?
+            .get(cx, "isPrototypeOf")?,
         constructor,
         &[val],
     )?;
@@ -146,7 +188,7 @@ fn is_instance_of(cx: &ZqCtx<'_>, val: ZqValue<'_>, constructor: ZqValue<'_>) ->
 }
 
 /// Convert Uint8Array to Vec<u8>.
-pub fn uint8_array_to_bytes(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<Vec<u8>, ZqError> {
+pub fn uint8_array_to_bytes(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<Vec<u8>, ZqError> {
     let len = val.get(cx, "length")?.as_f64(cx)? as usize;
     let mut bytes = Vec::with_capacity(len);
     for i in 0..len {
@@ -158,7 +200,7 @@ pub fn uint8_array_to_bytes(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<Vec<u8>,
 }
 
 /// Convert Vec<u8> to Uint8Array.
-fn bytes_to_uint8_array<'a>(cx: &ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, ZqError> {
+fn bytes_to_uint8_array<'a>(cx: ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, ZqError> {
     let uint8_array = cx.get_global("Uint8Array")?;
     let arr = cx.array(&[]);
     for &byte in bytes {
@@ -168,7 +210,7 @@ fn bytes_to_uint8_array<'a>(cx: &ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>,
 }
 
 /// Convert BigInt to i64.
-fn bigint_to_i64(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
+fn bigint_to_i64(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
     // Use the BigInt.toString() method to convert to string
     let bigint = cx.get_global("BigInt")?;
     let to_string = val.get(cx, "toString")?;
@@ -179,14 +221,14 @@ fn bigint_to_i64(cx: &ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
 }
 
 /// Create BigInt from string.
-fn bigint_from_str<'a>(cx: &ZqCtx<'a>, s: &str) -> Result<ZqValue<'a>, ZqError> {
+fn bigint_from_str<'a>(cx: ZqCtx<'a>, s: &str) -> Result<ZqValue<'a>, ZqError> {
     let bigint = cx.get_global("BigInt")?;
     cx.call_function(bigint, cx.undefined(), &[cx.string(s)])
 }
 
 /// Convert a result row to a Changes-like object.
 pub fn build_changes<'a>(
-    cx: &ZqCtx<'a>,
+    cx: ZqCtx<'a>,
     changes: usize,
     last_insert_rowid: i64,
     safe_integers: bool,

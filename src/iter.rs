@@ -54,13 +54,13 @@ impl ZqAsyncIterable for SqlIter {
                 },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
 
         // Wait for the row
         let result = self
             .worker_rx
             .recv()
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
 
         match result {
             JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {
@@ -87,11 +87,11 @@ impl ZqAsyncIterable for SqlIter {
             },
             JobResult::Error(e) => {
                 self.done = true;
-                Err(ZqError::type_error(&e))
+                Err(ctx.throw(ZqErrorType::Type, &e))
             }
             _ => {
                 self.done = true;
-                Err(ZqError::type_error("unexpected result type"))
+                Err(ctx.throw(ZqErrorType::Type, "unexpected result type"))
             }
         }
     }

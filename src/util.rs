@@ -45,26 +45,27 @@ pub(crate) fn jsvalue_to_sqlite_value(
                             let json_str = array_to_json_string(ctx, val)?;
                             Ok(rusqlite::types::Value::Text(json_str))
                         } else {
-                            Err(ZqError::type_error("cannot convert object to SQLite value"))
+                            Err(ctx
+                                .throw(ZqErrorType::Type, "cannot convert object to SQLite value"))
                         }
                     }
                 }
             }
         }
-        _ => Err(ZqError::type_error("cannot convert value to SQLite type")),
+        _ => Err(ctx.throw(ZqErrorType::Type, "cannot convert value to SQLite type")),
     }
 }
 
 /// Convert multiple JS arguments to SQLite values for binding.
 pub fn js_args_to_sqlite<'a>(
-    cx: ZqCtx<'a>,
-    cc: &ZqCallInfo<'a>,
+    ctx: ZqCtx<'a>,
+    cc: &ZqCallInfo,
     start_idx: usize,
 ) -> Result<Vec<rusqlite::types::Value>, ZqError> {
     let mut values = Vec::new();
     for i in start_idx..cc.len() {
-        let val = cc.arg(cx, i);
-        values.push(jsvalue_to_sqlite_value(cx, val)?);
+        let val = cc.arg(i);
+        values.push(jsvalue_to_sqlite_value(ctx, val)?);
     }
     Ok(values)
 }
@@ -88,22 +89,22 @@ pub(crate) fn sqlite_err_msg(e: &rusqlite::Error) -> String {
 ///   everything else → TypeError (agrees with the `type_error`-based field).
 /// The full original message (including the `code=N;` prefix) is preserved so
 /// SQLite codes stay visible to the caller.
-pub(crate) fn sqlite_error_to_zq_error(msg: String) -> ZqError {
+pub(crate) fn throw_sqlite_error(ctx: ZqCtx, msg: String) -> ZqError {
     if let Some(rest) = msg.strip_prefix("code=") {
         if let Some((code_str, _)) = rest.split_once(';') {
             if let Ok(code) = code_str.trim().parse::<i32>() {
                 match code {
-                    25 | 19 | 8 | 21 => ZqError::range_error(&msg),
-                    _ => ZqError::type_error(&msg),
+                    25 | 19 | 8 | 21 => ctx.throw(ZqErrorType::Range, &msg),
+                    _ => ctx.throw(ZqErrorType::Type, &msg),
                 }
             } else {
-                ZqError::type_error(&msg)
+                ctx.throw(ZqErrorType::Type, &msg)
             }
         } else {
-            ZqError::type_error(&msg)
+            ctx.throw(ZqErrorType::Type, &msg)
         }
     } else {
-        ZqError::type_error(&msg)
+        ctx.throw(ZqErrorType::Type, &msg)
     }
 }
 
@@ -228,14 +229,12 @@ fn bytes_to_uint8_array<'a>(cx: ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, 
 }
 
 /// Convert BigInt to i64.
-fn bigint_to_i64(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
-    // Use the BigInt.toString() method to convert to string
-    let bigint = cx.get_global("BigInt")?;
-    let to_string = val.get_str(cx, "toString")?;
-    let s_val = cx.call_function(to_string, val, &[])?;
-    let s = s_val.as_string(cx)?;
+fn bigint_to_i64(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
+    let to_string = val.get_str(ctx, "toString")?;
+    let s_val = ctx.call_function(to_string, val, &[])?;
+    let s = s_val.as_string(ctx)?;
     s.parse::<i64>()
-        .map_err(|_| ZqError::range_error("BigInt value out of i64 range"))
+        .map_err(|_| ctx.throw(ZqErrorType::Range, "BigInt value out of i64 range"))
 }
 
 /// Create BigInt from string.

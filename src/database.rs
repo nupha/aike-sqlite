@@ -12,7 +12,7 @@ use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
     transaction::{JSTransaction, Transaction},
-    util::{self, build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_error_to_zq_error},
+    util::{self, build_changes, js_args_to_sqlite, sqlite_err_msg, throw_sqlite_error},
     SqlIter,
 };
 
@@ -617,18 +617,28 @@ fn count_placeholders(sql: &str) -> usize {
 /// Strict mode: ensure the number of bound values matches the SQL placeholder
 /// count (positional `?`). Named params ($, :, @) are not positionally mapped,
 /// so they are only validated by count — a mismatch throws RangeError.
-fn check_strict(sql: &str, params: &[rusqlite::types::Value], strict: bool) -> Result<(), ZqError> {
+fn check_strict(
+    ctx: ZqCtx,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+    strict: bool,
+) -> Result<(), ZqError> {
     if !strict {
         return Ok(());
     }
+
     let placeholders = count_placeholders(sql);
     if params.len() != placeholders {
-        return Err(ZqError::range_error(&format!(
-            "expected {placeholders} bound parameter(s), got {}",
-            params.len()
-        )));
+        Err(ctx.throw(
+            ZqErrorType::Range,
+            &format!(
+                "expected {placeholders} bound parameter(s), got {}",
+                params.len()
+            ),
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 // ── Zapi class definition ──
@@ -639,17 +649,18 @@ pub struct JSDatabase;
 #[zq_class_impl]
 #[allow(non_snake_case)]
 impl JSDatabase {
-    fn constructor<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    fn constructor<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`path` is required"));
+            ctx.throw(ZqErrorType::Type, "`path` is required");
+            return Err(ZqError);
         }
 
-        let path = cc.arg(ctx, 0).as_string(ctx)?;
+        let path = cc.arg(0).as_string(ctx)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut safe_integers = false;
         let mut strict = false;
         if cc.len() > 1 {
-            let opts = cc.arg(ctx, 1);
+            let opts = cc.arg(1);
             if !opts.is_undefined() {
                 if let Ok(v) = opts.get_str(ctx, "readonly") {
                     if !v.is_undefined() && v.as_bool(ctx)? {
@@ -695,22 +706,28 @@ impl JSDatabase {
     }
 
     #[zq_method]
-    fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+    fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this).ok_or_else(|| {
+            ctx.throw(ZqErrorType::Type, "not a Database");
+            ZqError
+        })?;
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`sql` is required"));
+            ctx.throw(ZqErrorType::Type, "`sql` is required");
+            return Err(ZqError);
         }
-        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+        let sql = cc.arg(0).as_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
-        check_strict(&sql, &params, p.strict)?;
+        check_strict(ctx, &sql, &params, p.strict)?;
         p.worker_tx
             .send(Job {
                 kind: JobKind::Execute { sql, params },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|_| {
+                ctx.throw(ZqErrorType::Type, "worker closed");
+                ZqError
+            })?;
 
         // 异步：work 阻塞等待 worker 结果，convert 在 JS 线程构建返回值。
         let rx = p.worker_rx.clone();
@@ -725,23 +742,29 @@ impl JSDatabase {
                     changes,
                     last_insert_rowid,
                 } => build_changes(cx, changes, last_insert_rowid, safe_integers),
-                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => {
+                    cx.throw(ZqErrorType::Type, "unexpected result type");
+                    Err(ZqError)
+                }
             },
         )
     }
 
     #[zq_method]
-    fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+    fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this).ok_or_else(|| {
+            ctx.throw(ZqErrorType::Type, "not a Database");
+            ZqError
+        })?;
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`sql` is required"));
+            ctx.throw(ZqErrorType::Type, "`sql` is required");
+            return Err(ZqError);
         }
-        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+        let sql = cc.arg(0).as_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
-        check_strict(&sql, &params, p.strict)?;
+        check_strict(ctx, &sql, &params, p.strict)?;
 
         // Send QueryStart to worker
         p.worker_tx
@@ -753,19 +776,24 @@ impl JSDatabase {
                 },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
+
         let result = p
             .worker_rx
             .recv()
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
 
         let (query_id, column_names) = match result {
             JobResult::QueryStart {
                 query_id,
                 column_names,
             } => (query_id, column_names),
-            JobResult::Error(e) => return Err(ZqError::type_error(&e)),
-            _ => return Err(ZqError::type_error("unexpected result type")),
+            JobResult::Error(e) => {
+                return Err(ctx.throw(ZqErrorType::Type, &e));
+            }
+            _ => {
+                return Err(ctx.throw(ZqErrorType::Type, "unexpected result type"));
+            }
         };
 
         let safe_integers = p.safe_integers;
@@ -782,22 +810,24 @@ impl JSDatabase {
     }
 
     #[zq_method]
-    fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+    fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`sql` is required"));
+            return Err(ctx.throw(ZqErrorType::Type, "`sql` is required"));
         }
-        let sql = cc.arg(ctx, 0).as_string(ctx)?;
+
+        let sql = cc.arg(0).as_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
-        check_strict(&sql, &params, p.strict)?;
+        check_strict(ctx, &sql, &params, p.strict)?;
         p.worker_tx
             .send(Job {
                 kind: JobKind::QueryOne { sql, params },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
 
         let rx = p.worker_rx.clone();
         let safe_integers = p.safe_integers;
@@ -822,19 +852,20 @@ impl JSDatabase {
                     }
                     None => Ok(ZqValue::null()),
                 },
-                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw(ZqErrorType::Type, "unexpected result type")),
             },
         )
     }
 
     #[zq_method]
-    fn begin<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
-        let kind = if cc.len() > 0 && !cc.arg(ctx, 0).is_undefined() {
-            Some(cc.arg(ctx, 0).as_string(ctx)?)
+    fn begin<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
+        let kind = if cc.len() > 0 && !cc.arg(0).is_undefined() {
+            Some(cc.arg(0).as_string(ctx)?)
         } else {
             None
         };
@@ -843,11 +874,12 @@ impl JSDatabase {
                 kind: JobKind::Begin { kind },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
+
         let result = p
             .worker_rx
             .recv()
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
         match result {
             JobResult::Begin { tx_id } => JSTransaction::new_instance(
                 ctx,
@@ -859,18 +891,19 @@ impl JSDatabase {
                     p.safe_integers,
                 ),
             ),
-            JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-            _ => Err(ZqError::type_error("unexpected result type")),
+            JobResult::Error(e) => Err(throw_sqlite_error(ctx, e)),
+            _ => Err(ctx.throw(ZqErrorType::Type, "unexpected result type")),
         }
     }
 
     #[zq_method(name = "serialize")]
     fn serialize_method<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
-        let name = if cc.len() > 0 && !cc.arg(ctx, 0).is_undefined() {
-            Some(cc.arg(ctx, 0).as_string(ctx)?)
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
+        let name = if cc.len() > 0 && !cc.arg(0).is_undefined() {
+            Some(cc.arg(0).as_string(ctx)?)
         } else {
             None
         };
@@ -879,7 +912,7 @@ impl JSDatabase {
                 kind: JobKind::Serialize { name },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
 
         let rx = p.worker_rx.clone();
         ctx.spawn_promise(
@@ -896,8 +929,8 @@ impl JSDatabase {
                     let uint8_array = cx.get_global("Uint8Array")?;
                     cx.call_constructor(uint8_array, &[arr])
                 }
-                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw(ZqErrorType::Type, "unexpected result type")),
             },
         )
     }
@@ -905,9 +938,10 @@ impl JSDatabase {
     #[zq_static_method(name = "deserialize")]
     fn deserialize<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`buffer` is required"));
+            return Err(ctx.throw(ZqErrorType::Type, "`buffer` is required"));
         }
-        let buf = cc.arg(ctx, 0);
+
+        let buf = cc.arg(0);
         let bytes = util::uint8_array_to_bytes(ctx, buf)?;
         let safe_integers = false;
 
@@ -967,19 +1001,22 @@ impl JSDatabase {
 
     #[zq_method(name = "loadExtension")]
     fn load_extension<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`path` is required"));
+            return Err(ctx.throw(ZqErrorType::Type, "`path` is required"));
         }
-        let path = cc.arg(ctx, 0).as_string(ctx)?;
+
+        let path = cc.arg(0).as_string(ctx)?;
         p.worker_tx
             .send(Job {
                 kind: JobKind::LoadExtension { path },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
+
         let rx = p.worker_rx.clone();
         ctx.spawn_promise(
             move || -> JobResult {
@@ -988,23 +1025,25 @@ impl JSDatabase {
             },
             move |cx, result| match result {
                 JobResult::LoadExtension => Ok(ZqValue::undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw(ZqErrorType::Type, "unexpected result type")),
             },
         )
     }
 
     #[zq_method(name = "fileControl")]
     fn file_control<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
         if cc.len() < 1 {
-            return Err(ZqError::type_error("`cmd` is required"));
+            return Err(ctx.throw(ZqErrorType::Type, "`cmd` is required"));
         }
-        let cmd = cc.arg(ctx, 0).as_i32(ctx)?;
-        let val = if cc.len() > 1 && !cc.arg(ctx, 1).is_undefined() {
-            cc.arg(ctx, 1).as_f64(ctx)? as i64
+
+        let cmd = cc.arg(0).as_i32(ctx)?;
+        let val = if cc.len() > 1 && !cc.arg(1).is_undefined() {
+            cc.arg(1).as_f64(ctx)? as i64
         } else {
             0
         };
@@ -1013,41 +1052,40 @@ impl JSDatabase {
                 kind: JobKind::FileControl { cmd, val },
                 tnx_id: None,
             })
-            .map_err(|_| ZqError::type_error("worker closed"))?;
+            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
+
         let rx = p.worker_rx.clone();
         ctx.spawn_promise(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |_, result| match result {
+            move |cx, result| match result {
                 JobResult::FileControl => Ok(ZqValue::undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
-                _ => Err(ZqError::type_error("unexpected result type")),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw(ZqErrorType::Type, "unexpected result type")),
             },
         )
     }
 
     #[zq_method(name = "close")]
     fn close<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this(ctx);
-        let p =
-            JSDatabase::payload(ctx, this).ok_or_else(|| ZqError::type_error("not a Database"))?;
+        let this = cc.this();
+        let p = JSDatabase::payload(ctx, this)
+            .ok_or_else(|| ctx.throw(ZqErrorType::Type, "not a Database"))?;
+
         let throw_on_error = if cc.len() > 0 {
-            cc.arg(ctx, 0).as_bool(ctx)?
+            cc.arg(0).as_bool(ctx)?
         } else {
             false
         };
 
-        if p.worker_tx
-            .send(Job {
-                kind: JobKind::Close,
-                tnx_id: None,
-            })
-            .is_err()
-        {
+        if let Err(e) = p.worker_tx.send(Job {
+            kind: JobKind::Close,
+            tnx_id: None,
+        }) {
             if throw_on_error {
-                return Err(ZqError::type_error("worker already closed"));
+                return Err(ctx.throw(ZqErrorType::Type, &e.to_string()));
             }
         }
 

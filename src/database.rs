@@ -12,7 +12,7 @@ use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
     transaction::{JSTransaction, Transaction},
-    util::{self, build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_error_to_zq},
+    util::{self, build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_error_to_zq_error},
     SqlIter,
 };
 
@@ -725,7 +725,7 @@ impl JSDatabase {
                     changes,
                     last_insert_rowid,
                 } => build_changes(cx, changes, last_insert_rowid, safe_integers),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -815,14 +815,14 @@ impl JSDatabase {
                             obj.set(
                                 cx,
                                 col_name,
-                                util::sqlite_value_to_js(cx, val, safe_integers)?,
+                                util::sqlite_value_to_js_value(cx, val, safe_integers)?,
                             )?;
                         }
                         Ok(obj)
                     }
                     None => Ok(cx.null()),
                 },
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -859,7 +859,7 @@ impl JSDatabase {
                     p.safe_integers,
                 ),
             ),
-            JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+            JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
             _ => Err(ZqError::type_error("unexpected result type")),
         }
     }
@@ -896,7 +896,7 @@ impl JSDatabase {
                     let uint8_array = cx.get_global("Uint8Array")?;
                     cx.call_constructor(uint8_array, &[arr])
                 }
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -988,7 +988,7 @@ impl JSDatabase {
             },
             move |cx, result| match result {
                 JobResult::LoadExtension => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -1022,7 +1022,7 @@ impl JSDatabase {
             },
             move |cx, result| match result {
                 JobResult::FileControl => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )

@@ -75,7 +75,7 @@ impl ZqAsyncIterable for SqlIter {
                         obj.set(
                             ctx,
                             col_name,
-                            util::sqlite_value_to_js(ctx, val, self.safe_integers)?,
+                            util::sqlite_value_to_js_value(ctx, val, self.safe_integers)?,
                         )?;
                     }
                     Ok(AsyncIterResult::Value(obj))

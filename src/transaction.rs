@@ -12,7 +12,7 @@ use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method};
 use crate::{
     database::{Job, JobKind, JobResult},
     iter::SqlIter,
-    util::{self, build_changes, js_args_to_sqlite, sqlite_error_to_zq},
+    util::{self, build_changes, js_args_to_sqlite, sqlite_error_to_zq_error},
 };
 
 struct TnxInner {
@@ -98,7 +98,7 @@ impl JSTransaction {
                     changes,
                     last_insert_rowid,
                 } => build_changes(cx, changes, last_insert_rowid, safe_integers),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -197,14 +197,14 @@ impl JSTransaction {
                             obj.set(
                                 cx,
                                 col_name,
-                                util::sqlite_value_to_js(cx, val, safe_integers)?,
+                                util::sqlite_value_to_js_value(cx, val, safe_integers)?,
                             )?;
                         }
                         Ok(obj)
                     }
                     None => Ok(cx.null()),
                 },
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -236,7 +236,7 @@ impl JSTransaction {
             },
             move |cx, result| match result {
                 JobResult::Commit => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -268,7 +268,7 @@ impl JSTransaction {
             },
             move |cx, result| match result {
                 JobResult::Rollback => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -385,7 +385,7 @@ impl JSSavepoint {
             },
             move |cx, result| match result {
                 JobResult::RollbackToSavepoint => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )
@@ -417,7 +417,7 @@ impl JSSavepoint {
             },
             move |cx, result| match result {
                 JobResult::ReleaseSavepoint => Ok(cx.undefined()),
-                JobResult::Error(e) => Err(sqlite_error_to_zq(e)),
+                JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
         )

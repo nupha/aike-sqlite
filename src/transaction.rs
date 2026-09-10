@@ -191,10 +191,10 @@ impl JSTransaction {
             move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
                     Some(values) => {
-                        let obj = cx.object();
+                        let obj = cx.new_object()?;
                         for (i, val) in values.iter().enumerate() {
                             let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                            obj.set(
+                            obj.set_str(
                                 cx,
                                 col_name,
                                 util::sqlite_value_to_js_value(cx, val, safe_integers)?,
@@ -202,7 +202,7 @@ impl JSTransaction {
                         }
                         Ok(obj)
                     }
-                    None => Ok(cx.null()),
+                    None => Ok(ZqValue::null()),
                 },
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
@@ -234,8 +234,8 @@ impl JSTransaction {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |cx, result| match result {
-                JobResult::Commit => Ok(cx.undefined()),
+            move |_, result| match result {
+                JobResult::Commit => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
@@ -266,8 +266,8 @@ impl JSTransaction {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |cx, result| match result {
-                JobResult::Rollback => Ok(cx.undefined()),
+            move |_, result| match result {
+                JobResult::Rollback => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
@@ -383,8 +383,8 @@ impl JSSavepoint {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |cx, result| match result {
-                JobResult::RollbackToSavepoint => Ok(cx.undefined()),
+            move |_, result| match result {
+                JobResult::RollbackToSavepoint => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
@@ -415,8 +415,8 @@ impl JSSavepoint {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |cx, result| match result {
-                JobResult::ReleaseSavepoint => Ok(cx.undefined()),
+            move |_, result| match result {
+                JobResult::ReleaseSavepoint => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },

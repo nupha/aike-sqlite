@@ -65,14 +65,14 @@ impl ZqAsyncIterable for SqlIter {
         match result {
             JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {
                 Some(values) => {
-                    let obj = ctx.object();
+                    let obj = ctx.new_object()?;
                     for (i, val) in values.iter().enumerate() {
                         let col_name = self
                             .column_names
                             .get(i)
                             .map(|s| s.as_str())
                             .unwrap_or("col");
-                        obj.set(
+                        obj.set_str(
                             ctx,
                             col_name,
                             util::sqlite_value_to_js_value(ctx, val, self.safe_integers)?,

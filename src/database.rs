@@ -168,7 +168,7 @@ pub struct DatabasePayload {
 }
 
 impl ZqGcTrace for DatabasePayload {
-    fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
+    fn trace(&self, _: &mut ZqGcTraceCtx) {}
 }
 
 // ── Worker thread ──
@@ -218,10 +218,10 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
     match job.kind {
         JobKind::Execute { sql, params } => execute_statement(state, &sql, &params, job.tnx_id),
         JobKind::QueryStart { sql, params, tx_id } => {
-            execute_query_start(state, &sql, &params, tx_id)
+            handle_query_start(state, &sql, &params, tx_id)
         }
         JobKind::FetchNextRow { query_id } => handle_fetch_next_row(state, query_id),
-        JobKind::QueryOne { sql, params } => execute_query_one(state, &sql, &params, job.tnx_id),
+        JobKind::QueryOne { sql, params } => handle_query_one(state, &sql, &params, job.tnx_id),
         JobKind::Begin { kind } => {
             let kind_str = kind.unwrap_or_else(|| "deferred".to_string());
             let tx_id = state.next_tx_id;
@@ -381,7 +381,7 @@ fn execute_statement(
 
 /// Start a query and save the cursor for lazy row-by-row iteration.
 /// Returns QueryStart with query_id and column_names.
-fn execute_query_start(
+fn handle_query_start(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
@@ -526,7 +526,7 @@ fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
     }
 }
 
-fn execute_query_one(
+fn handle_query_one(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
@@ -651,27 +651,27 @@ impl JSDatabase {
         if cc.len() > 1 {
             let opts = cc.arg(ctx, 1);
             if !opts.is_undefined() {
-                if let Ok(v) = opts.get(ctx, "readonly") {
+                if let Ok(v) = opts.get_str(ctx, "readonly") {
                     if !v.is_undefined() && v.as_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
                     }
                 }
-                if let Ok(v) = opts.get(ctx, "readwrite") {
+                if let Ok(v) = opts.get_str(ctx, "readwrite") {
                     if !v.is_undefined() && v.as_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
                     }
                 }
-                if let Ok(v) = opts.get(ctx, "create") {
+                if let Ok(v) = opts.get_str(ctx, "create") {
                     if !v.is_undefined() && !v.as_bool(ctx)? {
                         flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
                     }
                 }
-                if let Ok(v) = opts.get(ctx, "safeIntegers") {
+                if let Ok(v) = opts.get_str(ctx, "safeIntegers") {
                     if !v.is_undefined() {
                         safe_integers = v.as_bool(ctx)?;
                     }
                 }
-                if let Ok(v) = opts.get(ctx, "strict") {
+                if let Ok(v) = opts.get_str(ctx, "strict") {
                     if !v.is_undefined() {
                         strict = v.as_bool(ctx)?;
                     }
@@ -809,10 +809,10 @@ impl JSDatabase {
             move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
                     Some(values) => {
-                        let obj = cx.object();
+                        let obj = cx.new_object()?;
                         for (i, val) in values.iter().enumerate() {
                             let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                            obj.set(
+                            obj.set_str(
                                 cx,
                                 col_name,
                                 util::sqlite_value_to_js_value(cx, val, safe_integers)?,
@@ -820,7 +820,7 @@ impl JSDatabase {
                         }
                         Ok(obj)
                     }
-                    None => Ok(cx.null()),
+                    None => Ok(ZqValue::null()),
                 },
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
@@ -889,9 +889,9 @@ impl JSDatabase {
             },
             move |cx, result| match result {
                 JobResult::Serialize { data } => {
-                    let arr = cx.array(&[]);
+                    let arr = cx.new_array(&[])?;
                     for &byte in &data {
-                        let _ = arr.array_push(cx, cx.number(byte as f64));
+                        let _ = arr.array_push(cx, ZqValue::number(byte as f64));
                     }
                     let uint8_array = cx.get_global("Uint8Array")?;
                     cx.call_constructor(uint8_array, &[arr])
@@ -909,8 +909,8 @@ impl JSDatabase {
         }
         let buf = cc.arg(ctx, 0);
         let bytes = util::uint8_array_to_bytes(ctx, buf)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let safe_integers = false;
+
         let (worker_tx, job_rx) = bounded::<Job>(100);
         let (result_tx, worker_rx) = bounded::<JobResult>(100);
         thread::spawn(move || {
@@ -987,7 +987,7 @@ impl JSDatabase {
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
             move |cx, result| match result {
-                JobResult::LoadExtension => Ok(cx.undefined()),
+                JobResult::LoadExtension => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
@@ -1020,8 +1020,8 @@ impl JSDatabase {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))
             },
-            move |cx, result| match result {
-                JobResult::FileControl => Ok(cx.undefined()),
+            move |_, result| match result {
+                JobResult::FileControl => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(sqlite_error_to_zq_error(e)),
                 _ => Err(ZqError::type_error("unexpected result type")),
             },
@@ -1051,6 +1051,6 @@ impl JSDatabase {
             }
         }
 
-        Ok(ctx.undefined())
+        Ok(ZqValue::undefined())
     }
 }

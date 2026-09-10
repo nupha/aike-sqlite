@@ -5,6 +5,7 @@ mod database;
 mod iter;
 mod transaction;
 mod util;
+mod worker;
 
 pub(crate) use iter::SqlIter;
 

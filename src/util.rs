@@ -45,14 +45,13 @@ pub(crate) fn jsvalue_to_sqlite_value(
                             let json_str = array_to_json_string(ctx, val)?;
                             Ok(rusqlite::types::Value::Text(json_str))
                         } else {
-                            Err(ctx
-                                .throw(ZqErrorType::Type, "cannot convert object to SQLite value"))
+                            Err(ctx.throw_type("cannot convert object to SQLite value"))
                         }
                     }
                 }
             }
         }
-        _ => Err(ctx.throw(ZqErrorType::Type, "cannot convert value to SQLite type")),
+        _ => Err(ctx.throw_type("cannot convert value to SQLite type")),
     }
 }
 
@@ -94,17 +93,17 @@ pub(crate) fn throw_sqlite_error(ctx: ZqCtx, msg: String) -> ZqError {
         if let Some((code_str, _)) = rest.split_once(';') {
             if let Ok(code) = code_str.trim().parse::<i32>() {
                 match code {
-                    25 | 19 | 8 | 21 => ctx.throw(ZqErrorType::Range, &msg),
-                    _ => ctx.throw(ZqErrorType::Type, &msg),
+                    25 | 19 | 8 | 21 => ctx.throw_range(&msg),
+                    _ => ctx.throw_type(&msg),
                 }
             } else {
-                ctx.throw(ZqErrorType::Type, &msg)
+                ctx.throw_type(&msg)
             }
         } else {
-            ctx.throw(ZqErrorType::Type, &msg)
+            ctx.throw_type(&msg)
         }
     } else {
-        ctx.throw(ZqErrorType::Type, &msg)
+        ctx.throw_type(&msg)
     }
 }
 
@@ -234,7 +233,7 @@ fn bigint_to_i64(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
     let s_val = ctx.call_function(to_string, val, &[])?;
     let s = s_val.as_string(ctx)?;
     s.parse::<i64>()
-        .map_err(|_| ctx.throw(ZqErrorType::Range, "BigInt value out of i64 range"))
+        .map_err(|_| ctx.throw_range("BigInt value out of i64 range"))
 }
 
 /// Create BigInt from string.

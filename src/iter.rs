@@ -3,19 +3,18 @@
 
 //! Shared async iterator for SQL query results.
 
-use crossbeam_channel::{Receiver, Sender};
 use zuqe_zapi::*;
 
 use crate::{
     database::{Job, JobKind, JobResult},
     util,
+    worker::Worker,
 };
 
 /// Lazy async iterator that fetches rows one at a time from the worker thread.
 pub(crate) struct SqlIter {
     query_id: u64,
-    worker_tx: Sender<Job>,
-    worker_rx: Receiver<JobResult>,
+    worker: Worker,
     column_names: Vec<String>,
     safe_integers: bool,
     done: bool,
@@ -24,15 +23,13 @@ pub(crate) struct SqlIter {
 impl SqlIter {
     pub fn new(
         query_id: u64,
-        worker_tx: Sender<Job>,
-        worker_rx: Receiver<JobResult>,
+        worker: Worker,
         column_names: Vec<String>,
         safe_integers: bool,
     ) -> Self {
         Self {
             query_id,
-            worker_tx,
-            worker_rx,
+            worker,
             column_names,
             safe_integers,
             done: false,
@@ -46,21 +43,17 @@ impl ZqAsyncIterable for SqlIter {
             return Ok(AsyncIterResult::Done);
         }
 
-        // Send FetchNextRow request to worker
-        self.worker_tx
-            .send(Job {
+        // Send FetchNextRow request to worker, then wait for the row.
+        self.worker.send(
+            ctx,
+            Job {
                 kind: JobKind::FetchNextRow {
                     query_id: self.query_id,
                 },
                 tnx_id: None,
-            })
-            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
-
-        // Wait for the row
-        let result = self
-            .worker_rx
-            .recv()
-            .map_err(|e| ctx.throw(ZqErrorType::Type, &e.to_string()))?;
+            },
+        )?;
+        let result = self.worker.recv(ctx)?;
 
         match result {
             JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {
@@ -87,11 +80,11 @@ impl ZqAsyncIterable for SqlIter {
             },
             JobResult::Error(e) => {
                 self.done = true;
-                Err(ctx.throw(ZqErrorType::Type, &e))
+                Err(ctx.throw_type(&e))
             }
             _ => {
                 self.done = true;
-                Err(ctx.throw(ZqErrorType::Type, "unexpected result type"))
+                Err(ctx.throw_type("unexpected result type"))
             }
         }
     }

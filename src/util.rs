@@ -204,16 +204,14 @@ fn float32_array_to_bytes(cx: ZqCtx, val: ZqValue) -> Result<Vec<u8>, ZqError> {
 /// Check if a JS value is an Array.
 fn is_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     let array = cx.get_global_str("Array")?;
-    let is_array_fn = array.get_str(cx, "isArray")?;
-    let result = cx.call_function(is_array_fn, array, &[val])?;
+    let result = array.invoke_str(cx, "isArray", &[val])?;
     result.to_bool(cx)
 }
 
 /// Convert a JS array to a JSON string for SQLite TEXT storage.
 fn array_to_json_string(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
     let json = ctx.get_global_str("JSON")?;
-    let stringify = json.get_str(ctx, "stringify")?;
-    let result = ctx.call_function(stringify, json, &[val])?;
+    let result = json.invoke_str(ctx, "stringify", &[val])?;
     result.string_encode_utf8(ctx)
 }
 

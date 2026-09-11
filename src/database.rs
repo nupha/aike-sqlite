@@ -5,19 +5,19 @@
 
 use std::{collections::VecDeque, thread};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
 use zuqe_zapi::*;
 use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
-    SqlIter,
     transaction::{JSTransaction, Transaction},
     util::{
         build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_value_to_js_value,
         throw_sqlite_error, uint8_array_to_bytes,
     },
     worker::Worker,
+    SqlIter,
 };
 
 // ── Job types for the worker ──
@@ -654,7 +654,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).as_string(ctx)?;
+        let path = cc.arg(0).string_encode_utf8(ctx)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut safe_integers = false;
         let mut strict = false;
@@ -662,28 +662,28 @@ impl JSDatabase {
             let opts = cc.arg(1);
             if !opts.is_undefined() {
                 if let Ok(v) = opts.get_str(ctx, "readonly") {
-                    if !v.is_undefined() && v.as_bool(ctx)? {
+                    if !v.is_undefined() && v.to_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
                     }
                 }
                 if let Ok(v) = opts.get_str(ctx, "readwrite") {
-                    if !v.is_undefined() && v.as_bool(ctx)? {
+                    if !v.is_undefined() && v.to_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
                     }
                 }
                 if let Ok(v) = opts.get_str(ctx, "create") {
-                    if !v.is_undefined() && !v.as_bool(ctx)? {
+                    if !v.is_undefined() && !v.to_bool(ctx)? {
                         flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
                     }
                 }
                 if let Ok(v) = opts.get_str(ctx, "safeIntegers") {
                     if !v.is_undefined() {
-                        safe_integers = v.as_bool(ctx)?;
+                        safe_integers = v.to_bool(ctx)?;
                     }
                 }
                 if let Ok(v) = opts.get_str(ctx, "strict") {
                     if !v.is_undefined() {
-                        strict = v.as_bool(ctx)?;
+                        strict = v.to_bool(ctx)?;
                     }
                 }
             }
@@ -710,7 +710,7 @@ impl JSDatabase {
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
         p.worker.send(
@@ -740,7 +740,7 @@ impl JSDatabase {
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
@@ -791,7 +791,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
         p.worker.send(
@@ -830,7 +830,7 @@ impl JSDatabase {
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
         let kind = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).as_string(ctx)?)
+            Some(cc.arg(0).string_encode_utf8(ctx)?)
         } else {
             None
         };
@@ -859,7 +859,7 @@ impl JSDatabase {
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
         let name = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).as_string(ctx)?)
+            Some(cc.arg(0).string_encode_utf8(ctx)?)
         } else {
             None
         };
@@ -877,7 +877,7 @@ impl JSDatabase {
                 for &byte in &data {
                     let _ = arr.array_push(cx, ZqValue::int32(byte as i32));
                 }
-                let uint8_array = cx.get_global("Uint8Array")?;
+                let uint8_array = cx.get_global_str("Uint8Array")?;
                 cx.call_constructor(uint8_array, &[arr])
             }
             JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
@@ -957,7 +957,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).as_string(ctx)?;
+        let path = cc.arg(0).string_encode_utf8(ctx)?;
         p.worker.send(
             ctx,
             Job {
@@ -982,9 +982,9 @@ impl JSDatabase {
             return Err(ctx.throw_type("`cmd` is required"));
         }
 
-        let cmd = cc.arg(0).as_i32(ctx)?;
+        let cmd = cc.arg(0).to_i64(ctx)? as i32;
         let val = if cc.len() > 1 && !cc.arg(1).is_undefined() {
-            cc.arg(1).as_f64(ctx)? as i64
+            cc.arg(1).to_i64(ctx)?
         } else {
             0
         };
@@ -1009,7 +1009,7 @@ impl JSDatabase {
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
         let throw_on_error = if cc.len() > 0 {
-            cc.arg(0).as_bool(ctx)?
+            cc.arg(0).to_bool(ctx)?
         } else {
             false
         };

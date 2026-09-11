@@ -63,7 +63,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job {
@@ -94,7 +94,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         // Send QueryStart to worker
@@ -139,7 +139,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).as_string(ctx)?;
+        let sql = cc.arg(0).string_encode_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job {

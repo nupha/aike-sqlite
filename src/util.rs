@@ -10,16 +10,16 @@ pub(crate) fn jsvalue_to_sqlite_value(
 ) -> Result<rusqlite::types::Value, ZqError> {
     match val.value_type() {
         ZqValueType::Null | ZqValueType::Undefined => Ok(rusqlite::types::Value::Null),
-        ZqValueType::Bool => Ok(rusqlite::types::Value::Integer(val.as_bool(ctx)? as i64)),
+        ZqValueType::Bool => Ok(rusqlite::types::Value::Integer(val.to_bool(ctx)? as i64)),
         ZqValueType::Number => {
-            let n = val.as_f64(ctx)?;
+            let n = val.to_f64(ctx)?;
             if n.fract() == 0.0 && n.abs() < i64::MAX as f64 {
                 Ok(rusqlite::types::Value::Integer(n as i64))
             } else {
                 Ok(rusqlite::types::Value::Real(n))
             }
         }
-        ZqValueType::String => Ok(rusqlite::types::Value::Text(val.as_string(ctx)?)),
+        ZqValueType::String => Ok(rusqlite::types::Value::Text(val.string_encode_utf8(ctx)?)),
         ZqValueType::Object => {
             // Check if it's a Uint8Array (BLOB)
             let is_uint8_array = is_uint8_array(ctx, val)?;
@@ -146,7 +146,7 @@ fn is_uint8_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     if name.is_undefined() {
         return Ok(false);
     }
-    let name_str = name.as_string(cx)?;
+    let name_str = name.string_encode_utf8(cx)?;
     Ok(name_str == "Uint8Array")
 }
 
@@ -160,7 +160,7 @@ fn is_float32_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     if name.is_undefined() {
         return Ok(false);
     }
-    let name_str = name.as_string(cx)?;
+    let name_str = name.string_encode_utf8(cx)?;
     Ok(name_str == "Float32Array")
 }
 
@@ -175,7 +175,7 @@ fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     if name.is_undefined() {
         return Ok(false);
     }
-    let name_str = name.as_string(cx)?;
+    let name_str = name.string_encode_utf8(cx)?;
     Ok(name_str == "BigInt")
 }
 
@@ -184,7 +184,7 @@ pub fn uint8_array_to_bytes(cx: ZqCtx, val: ZqValue) -> Result<Vec<u8>, ZqError>
     let len = val.get_length_prop(cx)?;
     let mut bytes = Vec::with_capacity(len);
     for i in 0..len {
-        let byte = val.get(cx, i as i64)?.as_f64(cx)? as u8;
+        let byte = val.get(cx, ZqValue::number(i as f64))?.to_f64(cx)? as u8;
         bytes.push(byte);
     }
     Ok(bytes)
@@ -195,7 +195,7 @@ fn float32_array_to_bytes(cx: ZqCtx, val: ZqValue) -> Result<Vec<u8>, ZqError> {
     let len = val.get_length_prop(cx)?;
     let mut bytes = Vec::with_capacity(len * 4);
     for i in 0..len {
-        let f = val.get(cx, i as i64)?.as_f64(cx)? as f32;
+        let f = val.get(cx, ZqValue::number(i as f64))?.to_f64(cx)? as f32;
         bytes.extend_from_slice(&f.to_le_bytes());
     }
     Ok(bytes)
@@ -203,23 +203,23 @@ fn float32_array_to_bytes(cx: ZqCtx, val: ZqValue) -> Result<Vec<u8>, ZqError> {
 
 /// Check if a JS value is an Array.
 fn is_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
-    let array = cx.get_global("Array")?;
+    let array = cx.get_global_str("Array")?;
     let is_array_fn = array.get_str(cx, "isArray")?;
     let result = cx.call_function(is_array_fn, array, &[val])?;
-    result.as_bool(cx)
+    result.to_bool(cx)
 }
 
 /// Convert a JS array to a JSON string for SQLite TEXT storage.
-fn array_to_json_string(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
-    let json = cx.get_global("JSON")?;
-    let stringify = json.get_str(cx, "stringify")?;
-    let result = cx.call_function(stringify, json, &[val])?;
-    result.as_string(cx)
+fn array_to_json_string(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
+    let json = ctx.get_global_str("JSON")?;
+    let stringify = json.get_str(ctx, "stringify")?;
+    let result = ctx.call_function(stringify, json, &[val])?;
+    result.string_encode_utf8(ctx)
 }
 
 /// Convert Vec<u8> to Uint8Array.
 fn bytes_to_uint8_array<'a>(cx: ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, ZqError> {
-    let uint8_array = cx.get_global("Uint8Array")?;
+    let uint8_array = cx.get_global_str("Uint8Array")?;
     let arr = cx.new_array(&[])?;
     for &byte in bytes {
         let _ = arr.array_push(cx, ZqValue::int32(byte as i32));
@@ -229,16 +229,14 @@ fn bytes_to_uint8_array<'a>(cx: ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, 
 
 /// Convert BigInt to i64.
 fn bigint_to_i64(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
-    let to_string = val.get_str(ctx, "toString")?;
-    let s_val = ctx.call_function(to_string, val, &[])?;
-    let s = s_val.as_string(ctx)?;
+    let s = val.to_string(ctx)?.string_encode_utf8(ctx)?;
     s.parse::<i64>()
         .map_err(|_| ctx.throw_range("BigInt value out of i64 range"))
 }
 
 /// Create BigInt from string.
 fn bigint_from_str<'a>(cx: ZqCtx<'a>, s: &str) -> Result<ZqValue<'a>, ZqError> {
-    let bigint = cx.get_global("BigInt")?;
+    let bigint = cx.get_global_str("BigInt")?;
     let s = cx.new_string(s)?;
     cx.call_function(bigint, ZqValue::undefined(), std::slice::from_ref(&s))
 }

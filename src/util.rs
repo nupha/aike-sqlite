@@ -222,7 +222,7 @@ fn bytes_to_uint8_array<'a>(cx: ZqCtx<'a>, bytes: &[u8]) -> Result<ZqValue<'a>, 
     let uint8_array = cx.get_global("Uint8Array")?;
     let arr = cx.new_array(&[])?;
     for &byte in bytes {
-        let _ = arr.array_push(cx, ZqValue::number(byte as f64));
+        let _ = arr.array_push(cx, ZqValue::int32(byte as i32));
     }
     cx.call_constructor(uint8_array, &[arr])
 }
@@ -251,7 +251,7 @@ pub fn build_changes<'a>(
     safe_integers: bool,
 ) -> Result<ZqValue<'a>, ZqError> {
     let obj = cx.new_object()?;
-    obj.set_str(cx, "changes", ZqValue::number(changes as f64))?;
+    obj.set_str(cx, "changes", ZqValue::int32(changes as i32))?;
 
     if safe_integers {
         let rowid_str = last_insert_rowid.to_string();

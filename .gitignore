@@ -1,0 +1,9 @@
+/target
+
+*.md
+*.lock
+*.redb
+*.aike
+*.log
+*.dylib
+*.so

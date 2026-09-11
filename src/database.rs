@@ -5,19 +5,19 @@
 
 use std::{collections::VecDeque, thread};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rusqlite::{Connection, OpenFlags};
 use zuqe_zapi::*;
 use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
+    SqlIter,
     transaction::{JSTransaction, Transaction},
     util::{
         build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_value_to_js_value,
         throw_sqlite_error, uint8_array_to_bytes,
     },
     worker::Worker,
-    SqlIter,
 };
 
 // ── Job types for the worker ──
@@ -875,7 +875,7 @@ impl JSDatabase {
             JobResult::Serialize { data } => {
                 let arr = cx.new_array(&[])?;
                 for &byte in &data {
-                    let _ = arr.array_push(cx, ZqValue::number(byte as f64));
+                    let _ = arr.array_push(cx, ZqValue::int32(byte as i32));
                 }
                 let uint8_array = cx.get_global("Uint8Array")?;
                 cx.call_constructor(uint8_array, &[arr])

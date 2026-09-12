@@ -58,7 +58,7 @@ impl ZqAsyncIterable for SqlIter {
         match result {
             JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {
                 Some(values) => {
-                    let obj = ctx.new_object()?;
+                    let obj = ZqValue::object(ctx, )?;
                     for (i, val) in values.iter().enumerate() {
                         let col_name = self
                             .column_names

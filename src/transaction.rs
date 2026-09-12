@@ -63,7 +63,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job {
@@ -94,7 +94,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         // Send QueryStart to worker
@@ -139,7 +139,7 @@ impl JSTransaction {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job {
@@ -153,7 +153,7 @@ impl JSTransaction {
             .execute(ctx, job, move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
                     Some(values) => {
-                        let obj = cx.new_object()?;
+                        let obj = ZqValue::object(cx, )?;
                         for (i, val) in values.iter().enumerate() {
                             let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
                             obj.set_str(

@@ -654,7 +654,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).string_encode_utf8(ctx)?;
+        let path = cc.arg(0).to_utf8_string(ctx)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut safe_integers = false;
         let mut strict = false;
@@ -710,7 +710,7 @@ impl JSDatabase {
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
         p.worker.send(
@@ -740,7 +740,7 @@ impl JSDatabase {
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
@@ -791,7 +791,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).string_encode_utf8(ctx)?;
+        let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
         p.worker.send(
@@ -806,7 +806,7 @@ impl JSDatabase {
         p.worker.spawn(ctx, move |cx, result| match result {
             JobResult::QueryOne { row, column_names } => match row {
                 Some(values) => {
-                    let obj = cx.new_object()?;
+                    let obj = ZqValue::object(cx, )?;
                     for (i, val) in values.iter().enumerate() {
                         let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
                         obj.set_str(
@@ -830,7 +830,7 @@ impl JSDatabase {
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
         let kind = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).string_encode_utf8(ctx)?)
+            Some(cc.arg(0).to_utf8_string(ctx)?)
         } else {
             None
         };
@@ -859,7 +859,7 @@ impl JSDatabase {
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
         let name = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).string_encode_utf8(ctx)?)
+            Some(cc.arg(0).to_utf8_string(ctx)?)
         } else {
             None
         };
@@ -873,9 +873,9 @@ impl JSDatabase {
 
         p.worker.spawn(ctx, move |cx, result| match result {
             JobResult::Serialize { data } => {
-                let arr = cx.new_array(&[])?;
+                let arr = ZqValue::array(cx, &[])?;
                 for &byte in &data {
-                    let _ = arr.array_push(cx, ZqValue::int32(byte as i32));
+                    let _ = arr.push(cx, ZqValue::int32(byte as i32));
                 }
                 let uint8_array = cx.get_global_str("Uint8Array")?;
                 cx.call_constructor(uint8_array, &[arr])
@@ -957,7 +957,7 @@ impl JSDatabase {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).string_encode_utf8(ctx)?;
+        let path = cc.arg(0).to_utf8_string(ctx)?;
         p.worker.send(
             ctx,
             Job {

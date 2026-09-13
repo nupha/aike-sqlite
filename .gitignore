@@ -1,9 +1,6 @@
-/target
+*
 
-*.md
-*.lock
-*.redb
-*.aike
-*.log
-*.dylib
-*.so
+!src/
+!types/**/*.d.ts
+!tests/**/*.js
+!tests/**/*.mjs

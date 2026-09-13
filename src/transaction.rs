@@ -153,7 +153,7 @@ impl JSTransaction {
             .execute(ctx, job, move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
                     Some(values) => {
-                        let obj = ZqValue::object(cx, )?;
+                        let obj = ZqValue::new_object(cx)?;
                         for (i, val) in values.iter().enumerate() {
                             let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
                             obj.set_str(

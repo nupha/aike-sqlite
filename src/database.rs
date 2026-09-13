@@ -14,7 +14,7 @@ use crate::{
     transaction::{JSTransaction, Transaction},
     util::{
         build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_value_to_js_value,
-        throw_sqlite_error, uint8_array_to_bytes,
+        throw_sqlite_error,
     },
     worker::Worker,
     SqlIter,
@@ -806,7 +806,7 @@ impl JSDatabase {
         p.worker.spawn(ctx, move |cx, result| match result {
             JobResult::QueryOne { row, column_names } => match row {
                 Some(values) => {
-                    let obj = ZqValue::object(cx, )?;
+                    let obj = ZqValue::new_object(cx)?;
                     for (i, val) in values.iter().enumerate() {
                         let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
                         obj.set_str(
@@ -873,12 +873,7 @@ impl JSDatabase {
 
         p.worker.spawn(ctx, move |cx, result| match result {
             JobResult::Serialize { data } => {
-                let arr = ZqValue::array(cx, &[])?;
-                for &byte in &data {
-                    let _ = arr.push(cx, ZqValue::int32(byte as i32));
-                }
-                let uint8_array = cx.get_global_str("Uint8Array")?;
-                cx.call_constructor(uint8_array, &[arr])
+                ZqValue::new_buf(cx, ZqBufKind::TypedArrayUint8, &data)
             }
             JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
             _ => Err(cx.throw_type("unexpected result type")),
@@ -892,7 +887,7 @@ impl JSDatabase {
         }
 
         let buf = cc.arg(0);
-        let bytes = uint8_array_to_bytes(ctx, buf)?;
+        let bytes = buf.buf_bytes(ctx)?;
         let safe_integers = false;
 
         let (worker_tx, job_rx) = bounded::<Job>(100);

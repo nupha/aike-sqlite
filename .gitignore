@@ -1,6 +1,7 @@
 *
 
 !src/
+!src/**
 !types/
 !types/**/
 !tests/

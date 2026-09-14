@@ -1,6 +1,5 @@
 *
 
 !src/
-!types/**/*.d.ts
-!tests/**/*.js
-!tests/**/*.mjs
+!scripts/
+!tests/

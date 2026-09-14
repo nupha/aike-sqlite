@@ -24,7 +24,7 @@ pub(crate) fn jsvalue_to_sqlite_value(
             // Any binary buffer maps to a BLOB by its raw bytes: ArrayBuffer,
             // SharedArrayBuffer, DataView and every typed array. The kind check
             // is engine-level, so a spoofed `constructor.name` cannot lie.
-            match val.buf_kind(ctx)? {
+            match val.get_buf_type(ctx)? {
                 Some(_) => Ok(rusqlite::types::Value::Blob(val.buf_bytes(ctx)?)),
                 None => {
                     // Check if it's a BigInt

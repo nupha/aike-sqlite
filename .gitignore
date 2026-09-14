@@ -1,5 +1,7 @@
 *
 
 !src/
-!scripts/
+!types/
+!types/**/
 !tests/
+!tests/**

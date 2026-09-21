@@ -20,6 +20,21 @@ pub(crate) struct SqlIter {
     done: bool,
 }
 
+impl Drop for SqlIter {
+    fn drop(&mut self) {
+        // If the JS side abandoned the cursor without draining it, tell the
+        // worker to drop the ActiveQuery so it doesn't leak until close().
+        if !self.done {
+            self.worker.try_send(Job {
+                kind: JobKind::CancelQuery {
+                    query_id: self.query_id,
+                },
+                tnx_id: None,
+            });
+        }
+    }
+}
+
 impl SqlIter {
     pub fn new(
         query_id: u64,

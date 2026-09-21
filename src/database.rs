@@ -41,6 +41,10 @@ pub enum JobKind {
     FetchNextRow {
         query_id: u64,
     },
+    /// Drop a query cursor without draining it (fire-and-forget, no result)
+    CancelQuery {
+        query_id: u64,
+    },
     QueryOne {
         sql: String,
         params: Vec<rusqlite::types::Value>,
@@ -209,6 +213,10 @@ fn worker_thread(
             Ok(j) => j,
             Err(_) => break,
         };
+        if let JobKind::CancelQuery { query_id } = job.kind {
+            state.active_queries.remove(&query_id);
+            continue;
+        }
         let result = process_job(&mut state, job);
         if let JobResult::Closed = result {
             let _ = tx.send(result);
@@ -225,6 +233,11 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
             handle_query_start(state, &sql, &params, tx_id)
         }
         JobKind::FetchNextRow { query_id } => handle_fetch_next_row(state, query_id),
+        // Filtered out in the worker loop before reaching process_job.
+        JobKind::CancelQuery { query_id } => JobResult::QueryRow {
+            query_id,
+            row: None,
+        },
         JobKind::QueryOne { sql, params } => handle_query_one(state, &sql, &params, job.tnx_id),
         JobKind::Begin { kind } => {
             let kind_str = kind.unwrap_or_else(|| "deferred".to_string());
@@ -465,22 +478,18 @@ fn handle_query_start(
 
 /// Fetch the next row from an active query cursor.
 fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
-    let query = match state.active_queries.get_mut(&query_id) {
-        Some(q) => q,
-        None => return JobResult::Error(format!("no active query {query_id}")),
+    let Some(query) = state.active_queries.get_mut(&query_id) else {
+        return JobResult::Error(format!("no active query {query_id}"));
     };
 
     // Get the rows iterator (must exist if query is active)
-    let rows = match query.rows.as_mut() {
-        Some(r) => r,
-        None => {
-            // Iteration already complete
-            state.active_queries.remove(&query_id);
-            return JobResult::QueryRow {
-                query_id,
-                row: None,
-            };
-        }
+    let Some(rows) = query.rows.as_mut() else {
+        // Iteration already complete
+        state.active_queries.remove(&query_id);
+        return JobResult::QueryRow {
+            query_id,
+            row: None,
+        };
     };
 
     match rows.next() {
@@ -919,6 +928,10 @@ impl JSDatabase {
                     Ok(j) => j,
                     Err(_) => break,
                 };
+                if let JobKind::CancelQuery { query_id } = job.kind {
+                    state.active_queries.remove(&query_id);
+                    continue;
+                }
                 let result = process_job(&mut state, job);
                 if let JobResult::Closed = result {
                     let _ = result_tx.send(result);

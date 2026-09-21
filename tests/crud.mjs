@@ -94,6 +94,31 @@ await asyncTest("query with params", async () => {
   eq(rows.length, 2);
 });
 
+// Regression: two db.query() cursors on one connection must interleave without
+// one cancelling the other (the old single-active-cursor slot dropped the
+// first cursor when the second query started).
+await asyncTest("concurrent query cursors interleave", async () => {
+  const db = new Database(":memory:");
+  await db.execute("CREATE TABLE test (id INTEGER)");
+  for (let i = 0; i < 50; i++) await db.execute("INSERT INTO test VALUES (?)", i);
+
+  // Start a second cursor mid-iteration of the first; both must drain fully.
+  let mid = false;
+  const all = [];
+  for await (const row of db.query("SELECT id FROM test ORDER BY id")) {
+    all.push(row.id);
+    if (row.id === 10 && !mid) {
+      mid = true;
+      for await (const r of db.query("SELECT id FROM test WHERE id >= 40 ORDER BY id")) {
+        all.push(r.id + 100);
+      }
+    }
+  }
+  eq(mid, true);
+  eq(all.length, 50 + 10); // 50 outer + 10 inner rows
+  eq(all.slice(0, 11), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
 // ── data types ──
 await asyncTest("types", async () => {
   const db = new Database(":memory:");

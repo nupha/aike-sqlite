@@ -3,7 +3,10 @@
 
 //! Database class + per-DB worker (open, close, execute, query, queryOne, begin, serialize)
 
-use std::{collections::VecDeque, thread};
+use std::{
+    collections::{HashMap, VecDeque},
+    thread,
+};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
@@ -118,7 +121,7 @@ pub struct Job {
     pub tnx_id: Option<u32>,
 }
 
-/// Holds the active query cursor for lazy row iteration.
+/// Holds a live query cursor for lazy row iteration.
 ///
 /// # Safety
 ///
@@ -126,13 +129,11 @@ pub struct Job {
 /// 'static lifetime. This is safe because:
 /// 1. The Box is owned by WorkerState and dropped before the Connection
 /// 2. All access happens on the same worker thread
-/// 3. The cursor is invalidated (dropped) when a new query starts
+/// 3. Each cursor is independent; a cursor is removed only when its
+///    iteration completes (so concurrent queries never cancel each other)
 struct ActiveQuery {
-    query_id: u64,
     /// Boxed statement with 'static lifetime (safe because Box owns it on same thread)
     stmt: Box<rusqlite::Statement<'static>>,
-    /// Pointer to the statement used by rows (same as stmt ptr, but typed as 'static)
-    stmt_ptr: *mut rusqlite::Statement<'static>,
     /// Current row iterator, None after iteration completes
     rows: Option<rusqlite::Rows<'static>>,
     column_names: Vec<String>,
@@ -152,8 +153,8 @@ struct WorkerState {
     active_tx: Option<u32>,
     pending_tranxs: VecDeque<TxBlock>,
     savepoint_counter: u32,
-    /// Currently active lazy query cursor (only one at a time)
-    active_query: Option<ActiveQuery>,
+    /// Live lazy query cursors keyed by query_id (one per active db.query()).
+    active_queries: HashMap<u64, ActiveQuery>,
     next_query_id: u64,
     next_tx_id: u32,
 }
@@ -199,7 +200,7 @@ fn worker_thread(
         active_tx: None,
         pending_tranxs: VecDeque::new(),
         savepoint_counter: 0,
-        active_query: None,
+        active_queries: HashMap::new(),
         next_query_id: 1u64,
         next_tx_id: 1u32,
     };
@@ -414,9 +415,6 @@ fn handle_query_start(
         }
     }
 
-    // Invalidate any previous query cursor
-    state.active_query = None;
-
     let query_id = state.next_query_id;
     state.next_query_id += 1;
 
@@ -440,7 +438,6 @@ fn handle_query_start(
     };
     // Get a mutable reference to create rows
     let stmt_ref: &mut rusqlite::Statement<'static> = &mut *stmt_box;
-    let stmt_ptr = stmt_ref as *mut rusqlite::Statement<'static>;
 
     let row_iter = match stmt_ref.query(refs.as_slice()) {
         Ok(r) => r,
@@ -451,13 +448,14 @@ fn handle_query_start(
     // and the struct is dropped atomically. The borrow is valid on the same thread.
     let rows_static: rusqlite::Rows<'static> = unsafe { std::mem::transmute(row_iter) };
 
-    state.active_query = Some(ActiveQuery {
+    state.active_queries.insert(
         query_id,
-        stmt: stmt_box,
-        stmt_ptr,
-        rows: Some(rows_static),
-        column_names: column_names.clone(),
-    });
+        ActiveQuery {
+            stmt: stmt_box,
+            rows: Some(rows_static),
+            column_names: column_names.clone(),
+        },
+    );
 
     JobResult::QueryStart {
         query_id,
@@ -467,15 +465,9 @@ fn handle_query_start(
 
 /// Fetch the next row from an active query cursor.
 fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
-    let query = match &mut state.active_query {
-        Some(q) if q.query_id == query_id => q,
-        Some(q) => {
-            return JobResult::Error(format!(
-                "query {} was cancelled (new query {} started)",
-                query_id, q.query_id
-            ));
-        }
-        None => return JobResult::Error("no active query".to_string()),
+    let query = match state.active_queries.get_mut(&query_id) {
+        Some(q) => q,
+        None => return JobResult::Error(format!("no active query {query_id}")),
     };
 
     // Get the rows iterator (must exist if query is active)
@@ -483,7 +475,7 @@ fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
         Some(r) => r,
         None => {
             // Iteration already complete
-            state.active_query = None;
+            state.active_queries.remove(&query_id);
             return JobResult::QueryRow {
                 query_id,
                 row: None,
@@ -516,14 +508,14 @@ fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
         }
         Ok(None) => {
             // Iteration complete, drop the cursor
-            state.active_query = None;
+            state.active_queries.remove(&query_id);
             JobResult::QueryRow {
                 query_id,
                 row: None,
             }
         }
         Err(e) => {
-            state.active_query = None;
+            state.active_queries.remove(&query_id);
             JobResult::Error(sqlite_err_msg(&e))
         }
     }
@@ -918,7 +910,7 @@ impl JSDatabase {
                 active_tx: None,
                 pending_tranxs: VecDeque::new(),
                 savepoint_counter: 0,
-                active_query: None,
+                active_queries: HashMap::new(),
                 next_query_id: 1u64,
                 next_tx_id: 1u32,
             };

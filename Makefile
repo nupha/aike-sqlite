@@ -13,6 +13,7 @@ build:
 test: build
 	$(RUN) tests/crud.mjs
 	$(RUN) tests/transaction.mjs
+	$(RUN) tests/concurrent_cursors.mjs
 	$(RUN) tests/features.mjs
 	$(RUN) tests/fts5.mjs
 	$(RUN) tests/vec.mjs

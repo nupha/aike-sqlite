@@ -119,10 +119,24 @@ pub enum JobResult {
     Closed,
 }
 
-#[derive(Debug, Clone)]
+/// Per-job one-shot reply channel. `None` for fire-and-forget (close,
+/// CancelQuery, and tx-queue replay jobs whose caller already got a
+/// synthetic result).
+#[derive(Debug)]
 pub struct Job {
-    pub kind: JobKind,
-    pub tnx_id: Option<u32>,
+    pub(crate) kind: JobKind,
+    pub(crate) tnx_id: Option<u32>,
+    pub(crate) reply: Option<Sender<JobResult>>,
+}
+
+impl Job {
+    pub(crate) fn new(kind: JobKind, tnx_id: Option<u32>) -> Self {
+        Self {
+            kind,
+            tnx_id,
+            reply: None,
+        }
+    }
 }
 
 /// Holds a live query cursor for lazy row iteration.
@@ -181,24 +195,27 @@ impl ZqGcTrace for DatabasePayload {
 
 // ── Worker thread ──
 
-fn worker_thread(
-    rx: Receiver<Job>,
-    tx: Sender<JobResult>,
-    path: String,
-    flags: OpenFlags,
-    safe_integers: bool,
-) {
+/// Deliver `msg` as the open/deserialize failure on the first queued job.
+fn reject_first_job(rx: &Receiver<Job>, msg: String) {
+    if let Ok(mut job) = rx.recv() {
+        if let Some(reply) = job.reply.take() {
+            let _ = reply.send(JobResult::Error(msg));
+        }
+    }
+}
+
+fn worker_thread(rx: Receiver<Job>, path: String, flags: OpenFlags, safe_integers: bool) {
     let conn = match Connection::open_with_flags(&path, flags) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(JobResult::Error(sqlite_err_msg(&e)));
+            reject_first_job(&rx, sqlite_err_msg(&e));
             return;
         }
     };
     if path != ":memory:" && !path.starts_with("file::memory:") {
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     }
-    let mut state = WorkerState {
+    let state = WorkerState {
         conn,
         safe_integers,
         active_tx: None,
@@ -208,21 +225,27 @@ fn worker_thread(
         next_query_id: 1u64,
         next_tx_id: 1u32,
     };
-    loop {
-        let job = match rx.recv() {
-            Ok(j) => j,
-            Err(_) => break,
-        };
+    run_worker_loop(rx, state);
+}
+
+/// Drain jobs, replying on each job's own reply channel. Shared by the
+/// path-based worker and the deserialize worker so the reply protocol
+/// cannot drift between them.
+fn run_worker_loop(rx: Receiver<Job>, mut state: WorkerState) {
+    while let Ok(mut job) = rx.recv() {
         if let JobKind::CancelQuery { query_id } = job.kind {
             state.active_queries.remove(&query_id);
             continue;
         }
+        let reply = job.reply.take();
         let result = process_job(&mut state, job);
-        if let JobResult::Closed = result {
-            let _ = tx.send(result);
+        let closed = matches!(result, JobResult::Closed);
+        if let Some(r) = reply {
+            let _ = r.send(result);
+        }
+        if closed {
             break;
         }
-        let _ = tx.send(result);
     }
 }
 
@@ -368,13 +391,13 @@ fn execute_statement(
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
-            block.jobs.push_back(Job {
-                kind: JobKind::Execute {
+            block.jobs.push_back(Job::new(
+                JobKind::Execute {
                     sql: sql.to_string(),
                     params: params.to_vec(),
                 },
-                tnx_id: tx_id,
-            });
+                tx_id,
+            ));
             return JobResult::Execute {
                 changes: 0,
                 last_insert_rowid: 0,
@@ -411,14 +434,14 @@ fn handle_query_start(
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
-            tnx.jobs.push_back(Job {
-                kind: JobKind::QueryStart {
+            tnx.jobs.push_back(Job::new(
+                JobKind::QueryStart {
                     sql: sql.to_string(),
                     params: params.to_vec(),
                     tx_id,
                 },
-                tnx_id: tx_id,
-            });
+                tx_id,
+            ));
             let query_id = state.next_query_id;
             state.next_query_id += 1;
             return JobResult::QueryStart {
@@ -542,13 +565,13 @@ fn handle_query_one(
             .iter_mut()
             .find(|b| b.id == tx_id.unwrap_or(0))
         {
-            block.jobs.push_back(Job {
-                kind: JobKind::QueryOne {
+            block.jobs.push_back(Job::new(
+                JobKind::QueryOne {
                     sql: sql.to_string(),
                     params: params.to_vec(),
                 },
-                tnx_id: tx_id,
-            });
+                tx_id,
+            ));
             return JobResult::QueryOne {
                 row: None,
                 column_names: vec![],
@@ -689,14 +712,13 @@ impl JSDatabase {
                 }
             }
         }
-        let (worker_tx, job_rx) = bounded::<Job>(100);
-        let (result_tx, worker_rx) = bounded::<JobResult>(100);
         let path_clone = path.clone();
+        let (worker_tx, job_rx) = bounded::<Job>(100);
         thread::spawn(move || {
-            worker_thread(job_rx, result_tx, path_clone, flags, safe_integers);
+            worker_thread(job_rx, path_clone, flags, safe_integers);
         });
         let payload = DatabasePayload {
-            worker: Worker::new(worker_tx, worker_rx),
+            worker: Worker::new(worker_tx),
             safe_integers,
             strict,
         };
@@ -714,24 +736,19 @@ impl JSDatabase {
         let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
-        p.worker.send(
-            ctx,
-            Job {
-                kind: JobKind::Execute { sql, params },
-                tnx_id: None,
-            },
-        )?;
-
-        // 异步：work 阻塞等待 worker 结果，convert 在 JS 线程构建返回值。
         let safe_integers = p.safe_integers;
-        p.worker.spawn(ctx, move |cx, result| match result {
-            JobResult::Execute {
-                changes,
-                last_insert_rowid,
-            } => build_changes(cx, changes, last_insert_rowid, safe_integers),
-            JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-            _ => Err(cx.throw_type("unexpected result type")),
-        })
+        p.worker.promise(
+            ctx,
+            Job::new(JobKind::Execute { sql, params }, None),
+            move |cx, result| match result {
+                JobResult::Execute {
+                    changes,
+                    last_insert_rowid,
+                } => build_changes(cx, changes, last_insert_rowid, safe_integers),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw_type("unexpected result type")),
+            },
+        )
     }
 
     #[zq_method]
@@ -745,20 +762,17 @@ impl JSDatabase {
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
-        // Send QueryStart to worker
-        p.worker.send(
+        let result = p.worker.call(
             ctx,
-            Job {
-                kind: JobKind::QueryStart {
+            Job::new(
+                JobKind::QueryStart {
                     sql,
                     params,
                     tx_id: None,
                 },
-                tnx_id: None,
-            },
+                None,
+            ),
         )?;
-
-        let result = p.worker.recv(ctx)?;
 
         let (query_id, column_names) = match result {
             JobResult::QueryStart {
@@ -795,34 +809,31 @@ impl JSDatabase {
         let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
-        p.worker.send(
-            ctx,
-            Job {
-                kind: JobKind::QueryOne { sql, params },
-                tnx_id: None,
-            },
-        )?;
 
         let safe_integers = p.safe_integers;
-        p.worker.spawn(ctx, move |cx, result| match result {
-            JobResult::QueryOne { row, column_names } => match row {
-                Some(values) => {
-                    let obj = ZqValue::new_object(cx)?;
-                    for (i, val) in values.iter().enumerate() {
-                        let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                        obj.set_str(
-                            cx,
-                            col_name,
-                            sqlite_value_to_js_value(cx, val, safe_integers)?,
-                        )?;
+        p.worker.promise(
+            ctx,
+            Job::new(JobKind::QueryOne { sql, params }, None),
+            move |cx, result| match result {
+                JobResult::QueryOne { row, column_names } => match row {
+                    Some(values) => {
+                        let obj = ZqValue::new_object(cx)?;
+                        for (i, val) in values.iter().enumerate() {
+                            let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
+                            obj.set_str(
+                                cx,
+                                col_name,
+                                sqlite_value_to_js_value(cx, val, safe_integers)?,
+                            )?;
+                        }
+                        Ok(obj)
                     }
-                    Ok(obj)
-                }
-                None => Ok(ZqValue::null()),
+                    None => Ok(ZqValue::null()),
+                },
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw_type("unexpected result type")),
             },
-            JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-            _ => Err(cx.throw_type("unexpected result type")),
-        })
+        )
     }
 
     #[zq_method]
@@ -835,15 +846,9 @@ impl JSDatabase {
         } else {
             None
         };
-        p.worker.send(
-            ctx,
-            Job {
-                kind: JobKind::Begin { kind },
-                tnx_id: None,
-            },
-        )?;
-
-        let result = p.worker.recv(ctx)?;
+        let result = p
+            .worker
+            .call(ctx, Job::new(JobKind::Begin { kind }, None))?;
         match result {
             JobResult::Begin { tx_id } => JSTransaction::new_instance(
                 ctx,
@@ -864,21 +869,17 @@ impl JSDatabase {
         } else {
             None
         };
-        p.worker.send(
+        p.worker.promise(
             ctx,
-            Job {
-                kind: JobKind::Serialize { name },
-                tnx_id: None,
+            Job::new(JobKind::Serialize { name }, None),
+            move |cx, result| match result {
+                JobResult::Serialize { data } => {
+                    ZqValue::new_buf(cx, ZqBufKind::TypedArrayUint8, &data)
+                }
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw_type("unexpected result type")),
             },
-        )?;
-
-        p.worker.spawn(ctx, move |cx, result| match result {
-            JobResult::Serialize { data } => {
-                ZqValue::new_buf(cx, ZqBufKind::TypedArrayUint8, &data)
-            }
-            JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-            _ => Err(cx.throw_type("unexpected result type")),
-        })
+        )
     }
 
     #[zq_static_method(name = "deserialize")]
@@ -892,12 +893,11 @@ impl JSDatabase {
         let safe_integers = false;
 
         let (worker_tx, job_rx) = bounded::<Job>(100);
-        let (result_tx, worker_rx) = bounded::<JobResult>(100);
         thread::spawn(move || {
             let mut conn = match Connection::open_in_memory() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = result_tx.send(JobResult::Error(sqlite_err_msg(&e)));
+                    reject_first_job(&job_rx, sqlite_err_msg(&e));
                     return;
                 }
             };
@@ -910,10 +910,10 @@ impl JSDatabase {
                 )
             };
             if let Err(e) = conn.deserialize("main", owned, false) {
-                let _ = result_tx.send(JobResult::Error(sqlite_err_msg(&e)));
+                reject_first_job(&job_rx, sqlite_err_msg(&e));
                 return;
             }
-            let mut state = WorkerState {
+            let state = WorkerState {
                 conn,
                 safe_integers,
                 active_tx: None,
@@ -923,25 +923,10 @@ impl JSDatabase {
                 next_query_id: 1u64,
                 next_tx_id: 1u32,
             };
-            loop {
-                let job = match job_rx.recv() {
-                    Ok(j) => j,
-                    Err(_) => break,
-                };
-                if let JobKind::CancelQuery { query_id } = job.kind {
-                    state.active_queries.remove(&query_id);
-                    continue;
-                }
-                let result = process_job(&mut state, job);
-                if let JobResult::Closed = result {
-                    let _ = result_tx.send(result);
-                    break;
-                }
-                let _ = result_tx.send(result);
-            }
+            run_worker_loop(job_rx, state);
         });
         let payload = DatabasePayload {
-            worker: Worker::new(worker_tx, worker_rx),
+            worker: Worker::new(worker_tx),
             safe_integers,
             strict: false,
         };
@@ -958,19 +943,15 @@ impl JSDatabase {
         }
 
         let path = cc.arg(0).to_utf8_string(ctx)?;
-        p.worker.send(
+        p.worker.promise(
             ctx,
-            Job {
-                kind: JobKind::LoadExtension { path },
-                tnx_id: None,
+            Job::new(JobKind::LoadExtension { path }, None),
+            move |cx, result| match result {
+                JobResult::LoadExtension => Ok(ZqValue::undefined()),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw_type("unexpected result type")),
             },
-        )?;
-
-        p.worker.spawn(ctx, move |cx, result| match result {
-            JobResult::LoadExtension => Ok(ZqValue::undefined()),
-            JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-            _ => Err(cx.throw_type("unexpected result type")),
-        })
+        )
     }
 
     #[zq_method(name = "fileControl")]
@@ -988,19 +969,15 @@ impl JSDatabase {
         } else {
             0
         };
-        p.worker.send(
+        p.worker.promise(
             ctx,
-            Job {
-                kind: JobKind::FileControl { cmd, val },
-                tnx_id: None,
+            Job::new(JobKind::FileControl { cmd, val }, None),
+            move |cx, result| match result {
+                JobResult::FileControl => Ok(ZqValue::undefined()),
+                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                _ => Err(cx.throw_type("unexpected result type")),
             },
-        )?;
-
-        p.worker.spawn(ctx, move |cx, result| match result {
-            JobResult::FileControl => Ok(ZqValue::undefined()),
-            JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-            _ => Err(cx.throw_type("unexpected result type")),
-        })
+        )
     }
 
     #[zq_method(name = "close")]
@@ -1014,11 +991,7 @@ impl JSDatabase {
             false
         };
 
-        if !p.worker.try_send(Job {
-            kind: JobKind::Close,
-            tnx_id: None,
-        }) && throw_on_error
-        {
+        if !p.worker.try_send(Job::new(JobKind::Close, None)) && throw_on_error {
             return Err(ctx.throw_type("worker closed"));
         }
 

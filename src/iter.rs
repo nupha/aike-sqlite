@@ -25,12 +25,13 @@ impl Drop for SqlIter {
         // If the JS side abandoned the cursor without draining it, tell the
         // worker to drop the ActiveQuery so it doesn't leak until close().
         if !self.done {
-            self.worker.try_send(Job {
-                kind: JobKind::CancelQuery {
+            // Fire-and-forget: no reply channel, worker just drops the cursor.
+            self.worker.try_send(Job::new(
+                JobKind::CancelQuery {
                     query_id: self.query_id,
                 },
-                tnx_id: None,
-            });
+                None,
+            ));
         }
     }
 }
@@ -58,17 +59,16 @@ impl ZqAsyncIterable for SqlIter {
             return Ok(AsyncIterResult::Done);
         }
 
-        // Send FetchNextRow request to worker, then wait for the row.
-        self.worker.send(
+        // Per-job reply channel: this next() only ever sees its own row.
+        let result = self.worker.call(
             ctx,
-            Job {
-                kind: JobKind::FetchNextRow {
+            Job::new(
+                JobKind::FetchNextRow {
                     query_id: self.query_id,
                 },
-                tnx_id: None,
-            },
+                None,
+            ),
         )?;
-        let result = self.worker.recv(ctx)?;
 
         match result {
             JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {

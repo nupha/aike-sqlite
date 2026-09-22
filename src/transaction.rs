@@ -66,15 +66,12 @@ impl JSTransaction {
         let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        let job = Job {
-            kind: JobKind::Execute { sql, params },
-            tnx_id: Some(p.inner.tx_id),
-        };
+        let job = Job::new(JobKind::Execute { sql, params }, Some(p.inner.tx_id));
 
         let safe_integers = p.inner.safe_integers;
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::Execute {
                     changes,
                     last_insert_rowid,
@@ -97,17 +94,15 @@ impl JSTransaction {
         let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        // Send QueryStart to worker
-        let job = Job {
-            kind: JobKind::QueryStart {
+        let job = Job::new(
+            JobKind::QueryStart {
                 sql,
                 params,
                 tx_id: Some(p.inner.tx_id),
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
-        p.inner.worker.send(ctx, job)?;
-        let result = p.inner.worker.recv(ctx)?;
+            Some(p.inner.tx_id),
+        );
+        let result = p.inner.worker.call(ctx, job)?;
 
         let (query_id, column_names) = match result {
             JobResult::QueryStart {
@@ -142,15 +137,12 @@ impl JSTransaction {
         let sql = cc.arg(0).to_utf8_string(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        let job = Job {
-            kind: JobKind::QueryOne { sql, params },
-            tnx_id: Some(p.inner.tx_id),
-        };
+        let job = Job::new(JobKind::QueryOne { sql, params }, Some(p.inner.tx_id));
 
         let safe_integers = p.inner.safe_integers;
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
                     Some(values) => {
                         let obj = ZqValue::new_object(cx)?;
@@ -177,16 +169,16 @@ impl JSTransaction {
         let p =
             JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
 
-        let job = Job {
-            kind: JobKind::Commit {
+        let job = Job::new(
+            JobKind::Commit {
                 tx_id: p.inner.tx_id,
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
+            Some(p.inner.tx_id),
+        );
 
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::Commit => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
                 _ => Err(cx.throw_type("unexpected result type")),
@@ -199,16 +191,16 @@ impl JSTransaction {
         let p =
             JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
 
-        let job = Job {
-            kind: JobKind::Rollback {
+        let job = Job::new(
+            JobKind::Rollback {
                 tx_id: p.inner.tx_id,
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
+            Some(p.inner.tx_id),
+        );
 
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::Rollback => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
                 _ => Err(cx.throw_type("unexpected result type")),
@@ -223,16 +215,14 @@ impl JSTransaction {
 
         let savepoint_name = format!("sp_{}", p.inner.tx_id);
 
-        let job = Job {
-            kind: JobKind::Savepoint {
+        let job = Job::new(
+            JobKind::Savepoint {
                 name: savepoint_name.clone(),
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
+            Some(p.inner.tx_id),
+        );
 
-        p.inner.worker.send(ctx, job)?;
-
-        let _ = p.inner.worker.recv(ctx)?;
+        let _ = p.inner.worker.call(ctx, job)?;
 
         JSSavepoint::new_instance(
             ctx,
@@ -284,16 +274,16 @@ impl JSSavepoint {
         let this = cc.this();
         let p = JSSavepoint::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Savepoint"))?;
 
-        let job = Job {
-            kind: JobKind::RollbackToSavepoint {
+        let job = Job::new(
+            JobKind::RollbackToSavepoint {
                 name: p.inner.name.clone(),
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
+            Some(p.inner.tx_id),
+        );
 
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::RollbackToSavepoint => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
                 _ => Err(cx.throw_type("unexpected result type")),
@@ -305,16 +295,16 @@ impl JSSavepoint {
         let this = cc.this();
         let p = JSSavepoint::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Savepoint"))?;
 
-        let job = Job {
-            kind: JobKind::ReleaseSavepoint {
+        let job = Job::new(
+            JobKind::ReleaseSavepoint {
                 name: p.inner.name.clone(),
             },
-            tnx_id: Some(p.inner.tx_id),
-        };
+            Some(p.inner.tx_id),
+        );
 
         p.inner
             .worker
-            .execute(ctx, job, move |cx, result| match result {
+            .promise(ctx, job, move |cx, result| match result {
                 JobResult::ReleaseSavepoint => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
                 _ => Err(cx.throw_type("unexpected result type")),

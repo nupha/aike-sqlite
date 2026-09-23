@@ -163,47 +163,31 @@ impl JSTransaction {
             })
     }
 
-    #[zq_method]
-    fn commit<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+    /// Single body dispatched to both JS names by magic: 0 = commit, 1 =
+    /// rollback.
+    #[zq_method(name = "commit", magic = 0)]
+    #[zq_method(name = "rollback", magic = 1)]
+    fn commit_or_rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         // Take the payload synchronously so the tx is closed (payload-less)
         // even if the returned promise is never awaited.
         let p = JSTransaction::take_payload(ctx, cc.this())
             .ok_or_else(|| ctx.throw_type("transaction is closed"))?;
 
-        let job = Job::new(
+        let kind = if cc.magic() == 0 {
             JobKind::Commit {
                 tx_id: p.inner.tx_id,
-            },
-            Some(p.inner.tx_id),
-        );
-
-        p.inner
-            .worker
-            .promise(ctx, job, move |cx, result| match result {
-                JobResult::Commit => Ok(ZqValue::undefined()),
-                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-                _ => Err(cx.throw_type("unexpected result type")),
-            })
-    }
-
-    #[zq_method]
-    fn rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        // Take the payload synchronously so the tx is closed (payload-less)
-        // even if the returned promise is never awaited.
-        let p = JSTransaction::take_payload(ctx, cc.this())
-            .ok_or_else(|| ctx.throw_type("transaction is closed"))?;
-
-        let job = Job::new(
+            }
+        } else {
             JobKind::Rollback {
                 tx_id: p.inner.tx_id,
-            },
-            Some(p.inner.tx_id),
-        );
+            }
+        };
+        let job = Job::new(kind, Some(p.inner.tx_id));
 
         p.inner
             .worker
             .promise(ctx, job, move |cx, result| match result {
-                JobResult::Rollback => Ok(ZqValue::undefined()),
+                JobResult::Commit | JobResult::Rollback => Ok(ZqValue::undefined()),
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
                 _ => Err(cx.throw_type("unexpected result type")),
             })

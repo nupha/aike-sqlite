@@ -4,12 +4,20 @@ let pass = 0;
 let fail = 0;
 
 async function asyncTest(name, fn) {
-  try { await fn(); console.log("PASS " + name); pass++; }
-  catch (e) { console.log("FAIL " + name + "  (" + e + ")"); fail++; }
+  try {
+    await fn();
+    console.log("PASS " + name);
+    pass++;
+  } catch (e) {
+    console.log("FAIL " + name + "  (" + e + ")");
+    fail++;
+  }
 }
 function eq(a, b, msg) {
-  const sa = JSON.stringify(a), sb = JSON.stringify(b);
-  if (sa !== sb) throw Error((msg ? msg + ": " : "") + "got " + sa + ", expected " + sb);
+  const sa = JSON.stringify(a),
+    sb = JSON.stringify(b);
+  if (sa !== sb)
+    throw Error((msg ? msg + ": " : "") + "got " + sa + ", expected " + sb);
 }
 
 // ── Basic transaction operations ──
@@ -22,7 +30,8 @@ await asyncTest("transaction commit", async () => {
   await tx.execute("INSERT INTO test VALUES (2)");
   await tx.commit();
   const rows = [];
-  for await (const row of db.query("SELECT * FROM test ORDER BY id")) rows.push(row);
+  for await (const row of db.query("SELECT * FROM test ORDER BY id"))
+    rows.push(row);
   eq(rows.length, 2);
 });
 
@@ -54,7 +63,8 @@ await asyncTest("transaction query", async () => {
   await db.execute("INSERT INTO test VALUES (2)");
   const tx = db.begin();
   const rows = [];
-  for await (const row of tx.query("SELECT * FROM test ORDER BY id")) rows.push(row);
+  for await (const row of tx.query("SELECT * FROM test ORDER BY id"))
+    rows.push(row);
   eq(rows.length, 2);
   await tx.commit();
 });
@@ -73,11 +83,15 @@ await asyncTest("sequential tx commit order", async () => {
   }
 
   const rows = [];
-  for await (const row of db.query("SELECT * FROM log ORDER BY rowid")) rows.push(row);
+  for await (const row of db.query("SELECT * FROM log ORDER BY rowid"))
+    rows.push(row);
   eq(rows.length, 6);
-  eq(rows[0].tx_id, 1); eq(rows[1].tx_id, 1);
-  eq(rows[2].tx_id, 2); eq(rows[3].tx_id, 2);
-  eq(rows[4].tx_id, 3); eq(rows[5].tx_id, 3);
+  eq(rows[0].tx_id, 1);
+  eq(rows[1].tx_id, 1);
+  eq(rows[2].tx_id, 2);
+  eq(rows[3].tx_id, 2);
+  eq(rows[4].tx_id, 3);
+  eq(rows[5].tx_id, 3);
 });
 
 await asyncTest("tx commit then query visible to next tx", async () => {
@@ -118,7 +132,8 @@ await asyncTest("rollback then new tx", async () => {
   await tx2.commit();
 
   const rows = [];
-  for await (const row of db.query("SELECT * FROM t ORDER BY id")) rows.push(row);
+  for await (const row of db.query("SELECT * FROM t ORDER BY id"))
+    rows.push(row);
   eq(rows.length, 1);
   eq(rows[0].id, 2);
 });
@@ -135,5 +150,55 @@ await asyncTest("read-your-writes in tx", async () => {
   await tx.commit();
 });
 
+await asyncTest("tx is closed after commit/rollback", async () => {
+  for (const end of ["commit", "rollback"]) {
+    const db = new Database(":memory:");
+    await db.execute("CREATE TABLE t (id INTEGER)");
+
+    const tx = db.begin();
+    await tx.execute("INSERT INTO t VALUES (1)");
+    await tx[end]();
+
+    const fns = [
+      () => tx.execute("INSERT INTO t VALUES (2)"),
+      () => tx.queryOne("SELECT * FROM t"),
+      () => tx.query("SELECT * FROM t"),
+      () => tx.commit(),
+      () => tx.rollback(),
+    ];
+    for (const fn of fns) {
+      try {
+        await fn();
+        throw Error("expected throw");
+      } catch (e) {
+        if (String(e).indexOf("transaction is closed") < 0) throw e;
+      }
+    }
+  }
+});
+
+await asyncTest("un-awaited commit/rollback still closes tx", async () => {
+  for (const end of ["commit", "rollback"]) {
+    const db = new Database(":memory:");
+    await db.execute("CREATE TABLE t (id INTEGER)");
+
+    const tx = db.begin();
+    await tx.execute("INSERT INTO t VALUES (1)");
+    tx[end]();
+    try {
+      await tx.execute("INSERT INTO t VALUES (2)");
+      throw Error("expected throw");
+    } catch (e) {
+      if (String(e).indexOf("transaction is closed") < 0) throw e;
+    }
+    await db.execute("CREATE TABLE dummy (x INTEGER)");
+    const row = await db.queryOne("SELECT count(*) AS n FROM t");
+    eq(row.n, end === "commit" ? 1 : 0);
+  }
+});
+
 if (fail === 0) console.log("ALL PASS (" + pass + " tests)");
-else { console.log(fail + " FAILURES (" + pass + " passed, " + fail + " failed)"); process.exit(1); }
+else {
+  console.log(fail + " FAILURES (" + pass + " passed, " + fail + " failed)");
+  process.exit(1);
+}

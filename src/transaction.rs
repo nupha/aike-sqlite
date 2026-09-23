@@ -24,6 +24,8 @@ struct TnxInner {
 
 pub struct Transaction {
     inner: Arc<TnxInner>,
+    /// Set synchronously on commit()/rollback(); every further method throws.
+    closed: bool,
 }
 
 impl Transaction {
@@ -35,12 +37,36 @@ impl Transaction {
                 worker,
                 safe_integers,
             }),
+            closed: false,
         }
     }
 }
 
 impl ZqGcTrace for Transaction {
     fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
+}
+
+/// Fetch the `this` payload and reject methods called on a closed transaction.
+fn get_trnx_payload<'a>(ctx: ZqCtx<'a>, this: &ZqValue<'a>) -> Result<&'a Transaction, ZqError> {
+    let p =
+        JSTransaction::payload(ctx, *this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    if p.closed {
+        return Err(ctx.throw_type("transaction is closed"));
+    }
+    Ok(p)
+}
+
+/// Mutable variant so commit()/rollback() can close the transaction.
+fn get_trnx_payload_mut<'a>(
+    ctx: ZqCtx<'a>,
+    this: &ZqValue<'a>,
+) -> Result<&'a mut Transaction, ZqError> {
+    let p = JSTransaction::payload_mut(ctx, *this)
+        .ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    if p.closed {
+        return Err(ctx.throw_type("transaction is closed"));
+    }
+    Ok(p)
 }
 
 #[zq_class(name = "Transaction", payload = Transaction)]
@@ -54,10 +80,8 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload(ctx, &cc.this())?;
 
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
@@ -82,10 +106,8 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload(ctx, &cc.this())?;
 
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
@@ -125,10 +147,8 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload(ctx, &cc.this())?;
 
         if cc.len() < 1 {
             return Err(ctx.throw_type("`sql` is required"));
@@ -164,10 +184,9 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn commit<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn commit<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload_mut(ctx, &cc.this())?;
+        p.closed = true;
 
         let job = Job::new(
             JobKind::Commit {
@@ -186,10 +205,9 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload_mut(ctx, &cc.this())?;
+        p.closed = true;
 
         let job = Job::new(
             JobKind::Rollback {
@@ -208,10 +226,8 @@ impl JSTransaction {
     }
 
     #[zq_method]
-    fn savepoint<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p =
-            JSTransaction::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Transaction"))?;
+    fn savepoint<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
+        let p = get_trnx_payload(ctx, &cc.this())?;
 
         let savepoint_name = format!("sp_{}", p.inner.tx_id);
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
 //! Database class + per-DB worker (open, close, execute, query, queryOne, begin, serialize)
 
@@ -105,9 +105,7 @@ pub enum JobResult {
     },
     Commit,
     Rollback,
-    Savepoint {
-        name: String,
-    },
+    Savepoint,
     ReleaseSavepoint,
     RollbackToSavepoint,
     Serialize {
@@ -150,7 +148,12 @@ impl Job {
 /// 3. Each cursor is independent; a cursor is removed only when its
 ///    iteration completes (so concurrent queries never cancel each other)
 struct ActiveQuery {
-    /// Boxed statement with 'static lifetime (safe because Box owns it on same thread)
+    /// Boxed statement with 'static lifetime (safe because Box owns it on same thread).
+    ///
+    /// Kept as an owning field even though the code never reads it directly: the
+    /// `rows` iterator borrows this statement's memory, so dropping `stmt` would
+    /// dangle `rows`. `#[allow(dead_code)]` documents that it is load-bearing.
+    #[allow(dead_code)]
     stmt: Box<rusqlite::Statement<'static>>,
     /// Current row iterator, None after iteration completes
     rows: Option<rusqlite::Rows<'static>>,
@@ -167,10 +170,8 @@ impl Drop for ActiveQuery {
 
 struct WorkerState {
     conn: Connection,
-    safe_integers: bool,
     active_tx: Option<u32>,
     pending_tranxs: VecDeque<TxBlock>,
-    savepoint_counter: u32,
     /// Live lazy query cursors keyed by query_id (one per active db.query()).
     active_queries: HashMap<u64, ActiveQuery>,
     next_query_id: u64,
@@ -204,7 +205,7 @@ fn reject_first_job(rx: &Receiver<Job>, msg: String) {
     }
 }
 
-fn worker_thread(rx: Receiver<Job>, path: String, flags: OpenFlags, safe_integers: bool) {
+fn worker_thread(rx: Receiver<Job>, path: String, flags: OpenFlags) {
     let conn = match Connection::open_with_flags(&path, flags) {
         Ok(c) => c,
         Err(e) => {
@@ -217,10 +218,8 @@ fn worker_thread(rx: Receiver<Job>, path: String, flags: OpenFlags, safe_integer
     }
     let state = WorkerState {
         conn,
-        safe_integers,
         active_tx: None,
         pending_tranxs: VecDeque::new(),
-        savepoint_counter: 0,
         active_queries: HashMap::new(),
         next_query_id: 1u64,
         next_tx_id: 1u32,
@@ -313,7 +312,7 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
         }
         JobKind::Savepoint { name } => match state.conn.execute_batch(&format!("SAVEPOINT {name}"))
         {
-            Ok(()) => JobResult::Savepoint { name },
+            Ok(()) => JobResult::Savepoint,
             Err(e) => JobResult::Error(sqlite_err_msg(&e)),
         },
         JobKind::ReleaseSavepoint { name } => {
@@ -674,11 +673,11 @@ pub struct JSDatabase;
 #[allow(non_snake_case)]
 impl JSDatabase {
     fn constructor<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).to_utf8_string(ctx)?;
+        let path = cc.arg(0).string_read_utf8(ctx)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut safe_integers = false;
         let mut strict = false;
@@ -715,7 +714,7 @@ impl JSDatabase {
         let path_clone = path.clone();
         let (worker_tx, job_rx) = bounded::<Job>(100);
         thread::spawn(move || {
-            worker_thread(job_rx, path_clone, flags, safe_integers);
+            worker_thread(job_rx, path_clone, flags);
         });
         let payload = DatabasePayload {
             worker: Worker::new(worker_tx),
@@ -730,10 +729,10 @@ impl JSDatabase {
     fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
         let safe_integers = p.safe_integers;
@@ -755,10 +754,10 @@ impl JSDatabase {
     fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
@@ -802,11 +801,11 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
@@ -841,8 +840,8 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        let kind = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).to_utf8_string(ctx)?)
+        let kind = if !cc.is_empty() && !cc.arg(0).is_undefined() {
+            Some(cc.arg(0).string_read_utf8(ctx)?)
         } else {
             None
         };
@@ -852,7 +851,7 @@ impl JSDatabase {
         match result {
             JobResult::Begin { tx_id } => JSTransaction::new_instance(
                 ctx,
-                Transaction::new(this.raw(), tx_id, p.worker.clone(), p.safe_integers),
+                Transaction::new(tx_id, p.worker.clone(), p.safe_integers),
             ),
             JobResult::Error(e) => Err(throw_sqlite_error(ctx, e)),
             _ => Err(ctx.throw_type("unexpected result type")),
@@ -864,8 +863,8 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        let name = if cc.len() > 0 && !cc.arg(0).is_undefined() {
-            Some(cc.arg(0).to_utf8_string(ctx)?)
+        let name = if !cc.is_empty() && !cc.arg(0).is_undefined() {
+            Some(cc.arg(0).string_read_utf8(ctx)?)
         } else {
             None
         };
@@ -884,12 +883,13 @@ impl JSDatabase {
 
     #[zq_static_method(name = "deserialize")]
     fn deserialize<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`buffer` is required"));
         }
 
         let buf = cc.arg(0);
         let bytes = buf.buf_bytes(ctx)?;
+        // deserialize has no options argument; match the constructor default.
         let safe_integers = false;
 
         let (worker_tx, job_rx) = bounded::<Job>(100);
@@ -915,10 +915,8 @@ impl JSDatabase {
             }
             let state = WorkerState {
                 conn,
-                safe_integers,
                 active_tx: None,
                 pending_tranxs: VecDeque::new(),
-                savepoint_counter: 0,
                 active_queries: HashMap::new(),
                 next_query_id: 1u64,
                 next_tx_id: 1u32,
@@ -938,11 +936,11 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`path` is required"));
         }
 
-        let path = cc.arg(0).to_utf8_string(ctx)?;
+        let path = cc.arg(0).string_read_utf8(ctx)?;
         p.worker.promise(
             ctx,
             Job::new(JobKind::LoadExtension { path }, None),
@@ -959,7 +957,7 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`cmd` is required"));
         }
 
@@ -985,7 +983,7 @@ impl JSDatabase {
         let this = cc.this();
         let p = JSDatabase::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Database"))?;
 
-        let throw_on_error = if cc.len() > 0 {
+        let throw_on_error = if !cc.is_empty() {
             cc.arg(0).to_bool(ctx)?
         } else {
             false

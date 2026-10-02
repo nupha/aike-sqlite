@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
 //! Shared handle to a per-connection worker thread.
 //!
@@ -31,11 +31,7 @@ impl Worker {
 
     /// Attach a fresh reply channel to `job` and queue it. On a shut-down
     /// worker, reports a `TypeError` to the engine and returns `Err`.
-    fn send_await(
-        &self,
-        ctx: ZqCtx<'_>,
-        mut job: Job,
-    ) -> Result<Receiver<JobResult>, ZqError> {
+    fn send_await(&self, ctx: ZqCtx<'_>, mut job: Job) -> Result<Receiver<JobResult>, ZqError> {
         let (reply, rx) = unbounded();
         job.reply = Some(reply);
         self.tx

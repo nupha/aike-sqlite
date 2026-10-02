@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
 use zuqe_zapi::*;
 
@@ -19,7 +19,7 @@ pub(crate) fn jsvalue_to_sqlite_value(
                 Ok(rusqlite::types::Value::Real(n))
             }
         }
-        ZqValueType::String => Ok(rusqlite::types::Value::Text(val.to_utf8_string(ctx)?)),
+        ZqValueType::String => Ok(rusqlite::types::Value::Text(val.string_read_utf8(ctx)?)),
         ZqValueType::Object => {
             // Any binary buffer maps to a BLOB by its raw bytes: ArrayBuffer,
             // SharedArrayBuffer, DataView and every typed array. The kind check
@@ -137,7 +137,7 @@ fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     if name.is_undefined() {
         return Ok(false);
     }
-    let name_str = name.to_utf8_string(cx)?;
+    let name_str = name.string_read_utf8(cx)?;
     Ok(name_str == "BigInt")
 }
 
@@ -152,12 +152,12 @@ fn is_array(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
 fn array_to_json_string(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
     let json = ctx.get_global_str("JSON")?;
     let result = json.invoke_str(ctx, "stringify", &[val])?;
-    result.to_utf8_string(ctx)
+    result.string_read_utf8(ctx)
 }
 
 /// Convert BigInt to i64.
 fn bigint_to_i64(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<i64, ZqError> {
-    let s = val.to_js_string(ctx)?.to_utf8_string(ctx)?;
+    let s = val.to_jsstring(ctx)?.string_read_utf8(ctx)?;
     s.parse::<i64>()
         .map_err(|_| ctx.throw_range("BigInt value out of i64 range"))
 }

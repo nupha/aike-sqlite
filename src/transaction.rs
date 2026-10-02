@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 John Ray <996351336@qq.com>
+// SPDX-FileCopyrightText: Copyright (c) 2026 John Ray <996351336@qq.com>
 
 //! Transaction class (run/query on an open block, commit/rollback)
 
@@ -16,7 +16,6 @@ use crate::{
 };
 
 struct TnxInner {
-    db_raw: u64,
     tx_id: u32,
     worker: Worker,
     safe_integers: bool,
@@ -27,10 +26,9 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub fn new(db_raw: u64, tx_id: u32, worker: Worker, safe_integers: bool) -> Self {
+    pub fn new(tx_id: u32, worker: Worker, safe_integers: bool) -> Self {
         Self {
             inner: Arc::new(TnxInner {
-                db_raw,
                 tx_id,
                 worker,
                 safe_integers,
@@ -63,11 +61,11 @@ impl JSTransaction {
     fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         let p = get_trnx_payload(ctx, &cc.this())?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job::new(JobKind::Execute { sql, params }, Some(p.inner.tx_id));
@@ -89,11 +87,11 @@ impl JSTransaction {
     fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         let p = get_trnx_payload(ctx, &cc.this())?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job::new(
@@ -130,11 +128,11 @@ impl JSTransaction {
     fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         let p = get_trnx_payload(ctx, &cc.this())?;
 
-        if cc.len() < 1 {
+        if cc.is_empty() {
             return Err(ctx.throw_type("`sql` is required"));
         }
 
-        let sql = cc.arg(0).to_utf8_string(ctx)?;
+        let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
         let job = Job::new(JobKind::QueryOne { sql, params }, Some(p.inner.tx_id));

@@ -59,7 +59,7 @@ impl Worker {
         C: for<'b> FnOnce(ZqCtx<'b>, JobResult) -> Result<ZqValue<'b>, ZqError> + 'static,
     {
         let rx = self.send_await(ctx, job)?;
-        ctx.spawn_promise(
+        ctx.promise_threaded(
             move || -> JobResult {
                 rx.recv()
                     .unwrap_or_else(|_| JobResult::Error("worker closed".to_string()))

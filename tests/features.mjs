@@ -83,7 +83,9 @@ await asyncTest("constraint error carries code", async () => {
   await db.execute("INSERT INTO t VALUES (1)");
   let msg = "";
   try { await db.execute("INSERT INTO t VALUES (1)"); } catch (e) { msg = String(e); }
-  eq(msg.includes("code=16"), true);
+  // SQLITE_CONSTRAINT is 19. (This asserted 16, the `ffi::ErrorCode` enum
+  // discriminant, while sqlite_err_msg wrote `code as i32`.)
+  eq(msg.includes("code=19"), true);
   db.close();
 });
 

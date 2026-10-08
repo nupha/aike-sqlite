@@ -65,33 +65,36 @@ pub fn js_args_to_sqlite<'a>(
 
 /// Convert a rusqlite error into a message that preserves the SQLite result
 /// code, e.g. `"code=19; UNIQUE constraint failed: t.id"`. The code prefix lets
-/// `sqlite_error_to_zq` recover it on the JS side.
+/// `throw_sqlite_error` map the code to a JS error type.
 pub(crate) fn sqlite_err_msg(e: &rusqlite::Error) -> String {
-    match e.sqlite_error_code() {
-        Some(code) => {
-            // XXX: `ffi::ErrorCode` is a fieldless enum, so `as i32` yields its
-            // discriminant, not the SQLite code (ConstraintViolation prints as 16,
-            // not 19). `sqlite_extended_error_code` holds the real one. Pre-existing;
-            // it makes every code below fall through to TypeError. Needs its own fix.
-            let n = code as i32;
-            format!("code={n}; {e}")
-        }
+    match e.sqlite_extended_error_code() {
+        // `ffi::ErrorCode` is a fieldless enum, so casting it to `i32` yields its
+        // discriminant (ConstraintViolation -> 16), not the SQLite result code.
+        // The numeric code lives in `extended_code`; mask to the primary code so
+        // it agrees with the `code` field even when an extended code arrives.
+        Some(code) => format!("code={}; {e}", code & 0xff),
         None => e.to_string(),
     }
 }
 
 /// Recover a `ZqError` from a worker error message. If it carries a `code=N`
 /// prefix, map SQLite result codes to the closest zq status:
-///   25 (SQLITE_RANGE) / 19 (SQLITE_CONSTRAINT) / 8 (READONLY) / 21 (MISUSE) → RangeError
+///   SQLITE_RANGE / SQLITE_CONSTRAINT / SQLITE_READONLY / SQLITE_MISUSE → RangeError
 ///   everything else → TypeError (agrees with the `type_error`-based field).
 /// The full original message (including the `code=N;` prefix) is preserved so
 /// SQLite codes stay visible to the caller.
 pub(crate) fn throw_sqlite_error(ctx: ZqCtx, msg: String) -> ZqError {
     if let Some(rest) = msg.strip_prefix("code=") {
         if let Some((code_str, _)) = rest.split_once(';') {
+            // Read the named constants rather than restating their numbers:
+            // `sqlite_err_msg` emits the numeric code, and a typo here would
+            // silently misroute the error type.
+            use rusqlite::ffi::{SQLITE_CONSTRAINT, SQLITE_MISUSE, SQLITE_RANGE, SQLITE_READONLY};
             if let Ok(code) = code_str.trim().parse::<i32>() {
                 match code {
-                    25 | 19 | 8 | 21 => ctx.throw_range(&msg),
+                    _c @ (SQLITE_RANGE | SQLITE_CONSTRAINT | SQLITE_READONLY | SQLITE_MISUSE) => {
+                        ctx.throw_range(&msg)
+                    }
                     _ => ctx.throw_type(&msg),
                 }
             } else {

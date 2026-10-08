@@ -142,18 +142,7 @@ impl JSTransaction {
             .worker
             .promise(ctx, job, move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
-                    Some(values) => {
-                        let obj = ZqValue::new_object(cx)?;
-                        for (i, val) in values.iter().enumerate() {
-                            let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                            obj.set_str(
-                                cx,
-                                col_name,
-                                util::sqlite_value_to_js_value(cx, val, safe_integers)?,
-                            )?;
-                        }
-                        Ok(obj)
-                    }
+                    Some(values) => util::build_row(cx, &column_names, &values, safe_integers),
                     None => Ok(ZqValue::null()),
                 },
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),

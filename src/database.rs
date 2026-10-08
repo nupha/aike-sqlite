@@ -5,10 +5,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    sync::mpsc::{sync_channel, Receiver},
     thread,
 };
 
-use crossbeam_channel::{bounded, Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
 use zuqe_zapi::*;
 use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
@@ -16,8 +16,7 @@ use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 use crate::{
     transaction::{JSTransaction, Transaction},
     util::{
-        build_changes, js_args_to_sqlite, sqlite_err_msg, sqlite_value_to_js_value,
-        throw_sqlite_error,
+        build_changes, build_row, js_args_to_sqlite, row_values, sqlite_err_msg, throw_sqlite_error,
     },
     worker::Worker,
     SqlIter,
@@ -37,9 +36,11 @@ pub enum JobKind {
         params: Vec<rusqlite::types::Value>,
         tx_id: Option<u32>,
     },
-    /// Fetch the next row from an active query cursor
-    FetchNextRow {
+    /// Fetch up to `max_rows` rows from an active query cursor in one job, so
+    /// a scan costs one queue hop per batch instead of one per row.
+    FetchRows {
         query_id: u64,
+        max_rows: usize,
     },
     /// Drop a query cursor without draining it (fire-and-forget, no result)
     CancelQuery {
@@ -91,10 +92,15 @@ pub enum JobResult {
         query_id: u64,
         column_names: Vec<String>,
     },
-    /// A single row fetched from the cursor, or None if done
-    QueryRow {
+    /// A batch of rows from the cursor. `exhausted` means the cursor ran dry
+    /// within this batch, so no further fetch is needed — a short batch is not
+    /// by itself the end of the stream. One reply carries up to the
+    /// `max_rows` the caller asked for, which is what keeps a scan's
+    /// queue-hop count proportional to batches, not rows.
+    Rows {
         query_id: u64,
-        row: Option<Vec<rusqlite::types::Value>>,
+        rows: Vec<Vec<rusqlite::types::Value>>,
+        exhausted: bool,
     },
     QueryOne {
         row: Option<Vec<rusqlite::types::Value>>,
@@ -117,14 +123,15 @@ pub enum JobResult {
     Closed,
 }
 
-/// Per-job one-shot reply channel. `None` for fire-and-forget (close,
-/// CancelQuery, and tx-queue replay jobs whose caller already got a
-/// synthetic result).
+/// Per-job one-shot reply channel: a zapi wake channel, so the worker's
+/// `send` wakes the parked event loop and the JS side never blocks on it.
+/// `None` for fire-and-forget (close, CancelQuery, and tx-queue replay jobs
+/// whose caller already got a synthetic result).
 #[derive(Debug)]
 pub struct Job {
     pub(crate) kind: JobKind,
     pub(crate) tnx_id: Option<u32>,
-    pub(crate) reply: Option<Sender<JobResult>>,
+    pub(crate) reply: Option<ZqWakeSender<JobResult>>,
 }
 
 impl Job {
@@ -254,11 +261,12 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
         JobKind::QueryStart { sql, params, tx_id } => {
             handle_query_start(state, &sql, &params, tx_id)
         }
-        JobKind::FetchNextRow { query_id } => handle_fetch_next_row(state, query_id),
+        JobKind::FetchRows { query_id, max_rows } => handle_fetch_rows(state, query_id, max_rows),
         // Filtered out in the worker loop before reaching process_job.
-        JobKind::CancelQuery { query_id } => JobResult::QueryRow {
+        JobKind::CancelQuery { query_id } => JobResult::Rows {
             query_id,
-            row: None,
+            rows: Vec::new(),
+            exhausted: true,
         },
         JobKind::QueryOne { sql, params } => handle_query_one(state, &sql, &params, job.tnx_id),
         JobKind::Begin { kind } => {
@@ -347,7 +355,7 @@ fn file_control_impl(conn: &Connection, cmd: i32, val: i64) -> JobResult {
     let rc = unsafe {
         rusqlite::ffi::sqlite3_file_control(
             conn.handle(),
-            b"main\0".as_ptr() as *const i8,
+            c"main".as_ptr(),
             cmd,
             &mut v as *mut i64 as *mut std::ffi::c_void,
         )
@@ -472,7 +480,7 @@ fn handle_query_start(
         Box::from_raw(Box::into_raw(Box::new(stmt)) as *mut rusqlite::Statement<'static>)
     };
     // Get a mutable reference to create rows
-    let stmt_ref: &mut rusqlite::Statement<'static> = &mut *stmt_box;
+    let stmt_ref: &mut rusqlite::Statement<'static> = &mut stmt_box;
 
     let row_iter = match stmt_ref.query(refs.as_slice()) {
         Ok(r) => r,
@@ -498,57 +506,69 @@ fn handle_query_start(
     }
 }
 
-/// Fetch the next row from an active query cursor.
-fn handle_fetch_next_row(state: &mut WorkerState, query_id: u64) -> JobResult {
+/// One batch's outcome, computed under the cursor's borrow and acted on
+/// afterwards: dropping the entry from `active_queries` needs that borrow to
+/// end first.
+struct Fetched {
+    rows: Vec<Vec<rusqlite::types::Value>>,
+    /// The cursor ran dry or broke: drop it once the reply is on its way.
+    spent: bool,
+    error: Option<String>,
+}
+
+/// Fetch up to `max_rows` rows from an active query cursor in one job.
+///
+/// A batch may be shorter than `max_rows`; `exhausted` says whether that was
+/// the end of the cursor (nothing left to fetch) or simply the batch limit.
+fn handle_fetch_rows(state: &mut WorkerState, query_id: u64, max_rows: usize) -> JobResult {
     let Some(query) = state.active_queries.get_mut(&query_id) else {
         return JobResult::Error(format!("no active query {query_id}"));
     };
 
-    // Get the rows iterator (must exist if query is active)
-    let Some(rows) = query.rows.as_mut() else {
-        // Iteration already complete
-        state.active_queries.remove(&query_id);
-        return JobResult::QueryRow {
-            query_id,
-            row: None,
-        };
-    };
-
-    match rows.next() {
-        Ok(Some(row)) => {
-            let mut values = Vec::new();
-            for i in 0..query.column_names.len() {
-                if let Ok(val_ref) = row.get_ref(i) {
-                    values.push(match val_ref {
-                        rusqlite::types::ValueRef::Null => rusqlite::types::Value::Null,
-                        rusqlite::types::ValueRef::Integer(i) => rusqlite::types::Value::Integer(i),
-                        rusqlite::types::ValueRef::Real(r) => rusqlite::types::Value::Real(r),
-                        rusqlite::types::ValueRef::Text(s) => {
-                            rusqlite::types::Value::Text(String::from_utf8_lossy(s).into_owned())
-                        }
-                        rusqlite::types::ValueRef::Blob(b) => {
-                            rusqlite::types::Value::Blob(b.to_vec())
-                        }
-                    });
+    let fetched = match query.rows.as_mut() {
+        Some(rows) => {
+            let ncols = query.column_names.len();
+            let mut batch = Vec::with_capacity(max_rows.min(64));
+            let mut spent = false;
+            let mut error = None;
+            for _ in 0..max_rows {
+                match rows.next() {
+                    Ok(Some(row)) => batch.push(row_values(row, ncols)),
+                    // End of cursor: keep what this batch already collected.
+                    Ok(None) => {
+                        spent = true;
+                        break;
+                    }
+                    Err(e) => {
+                        error = Some(sqlite_err_msg(&e));
+                        break;
+                    }
                 }
             }
-            JobResult::QueryRow {
-                query_id,
-                row: Some(values),
+            Fetched {
+                rows: batch,
+                spent,
+                error,
             }
         }
-        Ok(None) => {
-            // Iteration complete, drop the cursor
-            state.active_queries.remove(&query_id);
-            JobResult::QueryRow {
-                query_id,
-                row: None,
-            }
-        }
-        Err(e) => {
-            state.active_queries.remove(&query_id);
-            JobResult::Error(sqlite_err_msg(&e))
-        }
+        // Iteration already complete.
+        None => Fetched {
+            rows: Vec::new(),
+            spent: true,
+            error: None,
+        },
+    };
+
+    if fetched.spent || fetched.error.is_some() {
+        state.active_queries.remove(&query_id);
+    }
+    match fetched.error {
+        Some(e) => JobResult::Error(e),
+        None => JobResult::Rows {
+            query_id,
+            rows: fetched.rows,
+            exhausted: fetched.spent,
+        },
     }
 }
 
@@ -587,21 +607,7 @@ fn handle_query_one(
     let p = to_sql_params(params);
     let refs = to_refs(&p);
     let row_result = stmt.query_row(refs.as_slice(), |row| {
-        let mut values = Vec::new();
-        for i in 0..column_names.len() {
-            if let Ok(val_ref) = row.get_ref(i) {
-                values.push(match val_ref {
-                    rusqlite::types::ValueRef::Null => rusqlite::types::Value::Null,
-                    rusqlite::types::ValueRef::Integer(i) => rusqlite::types::Value::Integer(i),
-                    rusqlite::types::ValueRef::Real(r) => rusqlite::types::Value::Real(r),
-                    rusqlite::types::ValueRef::Text(s) => {
-                        rusqlite::types::Value::Text(String::from_utf8_lossy(s).into_owned())
-                    }
-                    rusqlite::types::ValueRef::Blob(b) => rusqlite::types::Value::Blob(b.to_vec()),
-                });
-            }
-        }
-        Ok(values)
+        Ok(row_values(row, column_names.len()))
     });
     match row_result {
         Ok(row) => JobResult::QueryOne {
@@ -684,27 +690,27 @@ impl JSDatabase {
         if cc.len() > 1 {
             let opts = cc.arg(1);
             if !opts.is_undefined() {
-                if let Ok(v) = opts.get_str(ctx, "readonly") {
+                if let Ok(v) = opts.get_property_str(ctx, "readonly") {
                     if !v.is_undefined() && v.to_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
                     }
                 }
-                if let Ok(v) = opts.get_str(ctx, "readwrite") {
+                if let Ok(v) = opts.get_property_str(ctx, "readwrite") {
                     if !v.is_undefined() && v.to_bool(ctx)? {
                         flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
                     }
                 }
-                if let Ok(v) = opts.get_str(ctx, "create") {
+                if let Ok(v) = opts.get_property_str(ctx, "create") {
                     if !v.is_undefined() && !v.to_bool(ctx)? {
                         flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
                     }
                 }
-                if let Ok(v) = opts.get_str(ctx, "safeIntegers") {
+                if let Ok(v) = opts.get_property_str(ctx, "safeIntegers") {
                     if !v.is_undefined() {
                         safe_integers = v.to_bool(ctx)?;
                     }
                 }
-                if let Ok(v) = opts.get_str(ctx, "strict") {
+                if let Ok(v) = opts.get_property_str(ctx, "strict") {
                     if !v.is_undefined() {
                         strict = v.to_bool(ctx)?;
                     }
@@ -712,7 +718,7 @@ impl JSDatabase {
             }
         }
         let path_clone = path.clone();
-        let (worker_tx, job_rx) = bounded::<Job>(100);
+        let (worker_tx, job_rx) = sync_channel::<Job>(100);
         thread::spawn(move || {
             worker_thread(job_rx, path_clone, flags);
         });
@@ -815,18 +821,7 @@ impl JSDatabase {
             Job::new(JobKind::QueryOne { sql, params }, None),
             move |cx, result| match result {
                 JobResult::QueryOne { row, column_names } => match row {
-                    Some(values) => {
-                        let obj = ZqValue::new_object(cx)?;
-                        for (i, val) in values.iter().enumerate() {
-                            let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
-                            obj.set_str(
-                                cx,
-                                col_name,
-                                sqlite_value_to_js_value(cx, val, safe_integers)?,
-                            )?;
-                        }
-                        Ok(obj)
-                    }
+                    Some(values) => build_row(cx, &column_names, &values, safe_integers),
                     None => Ok(ZqValue::null()),
                 },
                 JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
@@ -892,7 +887,7 @@ impl JSDatabase {
         // deserialize has no options argument; match the constructor default.
         let safe_integers = false;
 
-        let (worker_tx, job_rx) = bounded::<Job>(100);
+        let (worker_tx, job_rx) = sync_channel::<Job>(100);
         thread::spawn(move || {
             let mut conn = match Connection::open_in_memory() {
                 Ok(c) => c,
@@ -903,6 +898,12 @@ impl JSDatabase {
             };
             let data_ptr = bytes.as_ptr();
             let data_len = bytes.len();
+            // XXX: `OwnedData` requires a `sqlite3_malloc64` allocation and its
+            // Drop calls `sqlite3_free`, while `bytes` is a plain `Vec<u8>` that
+            // is also dropped when this closure returns — so this hands SQLite
+            // memory it must not free, and frees it twice. `deserialize_read_exact`
+            // is the rusqlite-blessed spelling (it mallocs through SQLite). Not
+            // touched here: it predates the worker refactor and needs its own fix.
             let owned = unsafe {
                 rusqlite::serialize::OwnedData::from_raw_nonnull(
                     std::ptr::NonNull::new_unchecked(data_ptr as *mut u8),

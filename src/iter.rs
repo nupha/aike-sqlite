@@ -3,6 +3,11 @@
 
 //! Shared async iterator for SQL query results.
 
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{Receiver, TryRecvError},
+};
+
 use zuqe_zapi::*;
 
 use crate::{
@@ -11,12 +16,27 @@ use crate::{
     worker::Worker,
 };
 
-/// Lazy async iterator that fetches rows one at a time from the worker thread.
+/// Rows asked for per worker round trip. One job answers with a whole batch,
+/// so a scan of N rows costs ceil(N / BATCH_ROWS) queue hops instead of N, and
+/// the JS thread waits at most once per batch.
+const BATCH_ROWS: usize = 64;
+
+/// Lazy async iterator that pulls rows from the worker thread in batches.
+///
+/// `next` never blocks the JS thread: while the worker's reply is still in
+/// flight it returns [`AsyncIterResult::Wait`], and the reply's send wakes the
+/// loop, which re-enters `next` on the next tick.
 pub(crate) struct SqlIter {
     query_id: u64,
     worker: Worker,
     column_names: Vec<String>,
     safe_integers: bool,
+    /// Rows already received but not yet handed to JS.
+    rows: VecDeque<Vec<rusqlite::types::Value>>,
+    /// Receiving end of the fetch in flight. Kept across ticks because `Wait`
+    /// re-enters `next` before the worker has answered; at most one fetch is
+    /// ever outstanding, so the buffered rows stay bounded by `BATCH_ROWS`.
+    inflight: Option<Receiver<JobResult>>,
     done: bool,
 }
 
@@ -48,58 +68,81 @@ impl SqlIter {
             worker,
             column_names,
             safe_integers,
+            rows: VecDeque::new(),
+            inflight: None,
             done: false,
         }
+    }
+
+    /// Queue a batch fetch unless one is already in flight, so a `Wait` tick
+    /// never doubles up on the worker.
+    fn fetch(&mut self, ctx: ZqCtx<'_>) -> Result<(), ZqError> {
+        if self.inflight.is_some() {
+            return Ok(());
+        }
+        // Per-fetch reply channel: this fetch only ever sees its own batch.
+        let rx = self.worker.request(
+            ctx,
+            Job::new(
+                JobKind::FetchRows {
+                    query_id: self.query_id,
+                    max_rows: BATCH_ROWS,
+                },
+                None,
+            ),
+        )?;
+        self.inflight = Some(rx);
+        Ok(())
     }
 }
 
 impl ZqAsyncIterable for SqlIter {
     fn next<'a>(&mut self, ctx: ZqCtx<'a>) -> Result<AsyncIterResult<'a>, ZqError> {
-        if self.done {
-            return Ok(AsyncIterResult::Done);
-        }
-
-        // Per-job reply channel: this next() only ever sees its own row.
-        let result = self.worker.call(
-            ctx,
-            Job::new(
-                JobKind::FetchNextRow {
-                    query_id: self.query_id,
-                },
-                None,
-            ),
-        )?;
-
-        match result {
-            JobResult::QueryRow { query_id, row } if query_id == self.query_id => match row {
-                Some(values) => {
-                    let obj = ZqValue::new_object(ctx)?;
-                    for (i, val) in values.iter().enumerate() {
-                        let col_name = self
-                            .column_names
-                            .get(i)
-                            .map(|s| s.as_str())
-                            .unwrap_or("col");
-                        obj.set_str(
-                            ctx,
-                            col_name,
-                            util::sqlite_value_to_js_value(ctx, val, self.safe_integers)?,
-                        )?;
-                    }
-                    Ok(AsyncIterResult::Value(obj))
-                }
-                None => {
-                    self.done = true;
-                    Ok(AsyncIterResult::Done)
-                }
-            },
-            JobResult::Error(e) => {
-                self.done = true;
-                Err(ctx.throw_type(&e))
+        loop {
+            if let Some(values) = self.rows.pop_front() {
+                let row = util::build_row(ctx, &self.column_names, &values, self.safe_integers)?;
+                return Ok(AsyncIterResult::Value(row));
             }
-            _ => {
-                self.done = true;
-                Err(ctx.throw_type("unexpected result type"))
+            if self.done {
+                return Ok(AsyncIterResult::Done);
+            }
+
+            self.fetch(ctx)?;
+
+            // Owned result, so the borrow of `self.inflight` ends here.
+            let Some(result) = self.inflight.as_ref().map(|rx| rx.try_recv()) else {
+                return Ok(AsyncIterResult::Done);
+            };
+            match result {
+                Ok(JobResult::Rows {
+                    query_id,
+                    rows,
+                    exhausted,
+                }) if query_id == self.query_id => {
+                    self.inflight = None;
+                    // End of stream: either this batch said so, or it came back
+                    // empty. Without the flag the final probe `for await` makes
+                    // after the last row would fetch from a dropped cursor.
+                    self.done = exhausted || rows.is_empty();
+                    self.rows.extend(rows);
+                }
+                Ok(JobResult::Error(e)) => {
+                    self.inflight = None;
+                    self.done = true;
+                    return Err(ctx.throw_type(&e));
+                }
+                Ok(_) => {
+                    self.inflight = None;
+                    self.done = true;
+                    return Err(ctx.throw_type("unexpected result type"));
+                }
+                // Still working: let the loop run other work and come back.
+                Err(TryRecvError::Empty) => return Ok(AsyncIterResult::Wait),
+                Err(TryRecvError::Disconnected) => {
+                    self.inflight = None;
+                    self.done = true;
+                    return Err(ctx.throw_type("worker closed"));
+                }
             }
         }
     }

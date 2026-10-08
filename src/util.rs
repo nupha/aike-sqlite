@@ -69,6 +69,10 @@ pub fn js_args_to_sqlite<'a>(
 pub(crate) fn sqlite_err_msg(e: &rusqlite::Error) -> String {
     match e.sqlite_error_code() {
         Some(code) => {
+            // XXX: `ffi::ErrorCode` is a fieldless enum, so `as i32` yields its
+            // discriminant, not the SQLite code (ConstraintViolation prints as 16,
+            // not 19). `sqlite_extended_error_code` holds the real one. Pre-existing;
+            // it makes every code below fall through to TypeError. Needs its own fix.
             let n = code as i32;
             format!("code={n}; {e}")
         }
@@ -124,16 +128,56 @@ pub(crate) fn sqlite_value_to_js_value<'a>(
     }
 }
 
+/// Copy the first `ncols` columns of `row` into owned rusqlite values.
+///
+/// A column whose `get_ref` fails is skipped rather than defaulted, so the
+/// resulting vector is only as long as the columns that could be read.
+pub(crate) fn row_values(row: &rusqlite::Row<'_>, ncols: usize) -> Vec<rusqlite::types::Value> {
+    (0..ncols)
+        .filter_map(|i| match row.get_ref(i) {
+            Ok(rusqlite::types::ValueRef::Null) => Some(rusqlite::types::Value::Null),
+            Ok(rusqlite::types::ValueRef::Integer(i)) => Some(rusqlite::types::Value::Integer(i)),
+            Ok(rusqlite::types::ValueRef::Real(r)) => Some(rusqlite::types::Value::Real(r)),
+            Ok(rusqlite::types::ValueRef::Text(s)) => Some(rusqlite::types::Value::Text(
+                String::from_utf8_lossy(s).into_owned(),
+            )),
+            Ok(rusqlite::types::ValueRef::Blob(b)) => {
+                Some(rusqlite::types::Value::Blob(b.to_vec()))
+            }
+            Err(_) => None,
+        })
+        .collect()
+}
+
+/// Build a JS row object from column names and owned column values.
+pub(crate) fn build_row<'a>(
+    cx: ZqCtx<'a>,
+    column_names: &[String],
+    values: &[rusqlite::types::Value],
+    safe_integers: bool,
+) -> Result<ZqValue<'a>, ZqError> {
+    let obj = ZqValue::new_object(cx)?;
+    for (i, val) in values.iter().enumerate() {
+        let col_name = column_names.get(i).map(|s| s.as_str()).unwrap_or("col");
+        obj.set_property_str(
+            cx,
+            col_name,
+            sqlite_value_to_js_value(cx, val, safe_integers)?,
+        )?;
+    }
+    Ok(obj)
+}
+
 // ── Helper functions for type checking ──
 
 /// Check if a JS value is a BigInt.
 fn is_bigint(cx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<bool, ZqError> {
     // Check constructor name
-    let constructor = val.get_str(cx, "constructor")?;
+    let constructor = val.get_property_str(cx, "constructor")?;
     if constructor.is_undefined() {
         return Ok(false);
     }
-    let name = constructor.get_str(cx, "name")?;
+    let name = constructor.get_property_str(cx, "name")?;
     if name.is_undefined() {
         return Ok(false);
     }
@@ -177,14 +221,14 @@ pub fn build_changes<'a>(
     safe_integers: bool,
 ) -> Result<ZqValue<'a>, ZqError> {
     let obj = ZqValue::new_object(cx)?;
-    obj.set_str(cx, "changes", ZqValue::int32(changes as i32))?;
+    obj.set_property_str(cx, "changes", ZqValue::int32(changes as i32))?;
 
     if safe_integers {
         let rowid_str = last_insert_rowid.to_string();
         let rowid = bigint_from_str(cx, &rowid_str)?;
-        obj.set_str(cx, "lastInsertRowid", rowid)?;
+        obj.set_property_str(cx, "lastInsertRowid", rowid)?;
     } else {
-        obj.set_str(
+        obj.set_property_str(
             cx,
             "lastInsertRowid",
             ZqValue::number(last_insert_rowid as f64),

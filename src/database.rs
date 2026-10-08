@@ -904,15 +904,19 @@ impl JSDatabase {
                 reject_first_job(&job_rx, sqlite_err_msg(&e));
                 return;
             }
-            let state = WorkerState {
-                conn,
-                active_tx: None,
-                pending_tranxs: VecDeque::new(),
-                active_queries: HashMap::new(),
-                next_query_id: 1u64,
-                next_tx_id: 1u32,
-            };
-            run_worker_loop(job_rx, state);
+
+            run_worker_loop(
+                job_rx,
+                WorkerState {
+                    conn,
+                    active_tx: None,
+                    pending_tranxs: VecDeque::new(),
+                    active_queries: HashMap::new(),
+                    next_query_id: 1u64,
+                    next_tx_id: 1u32,
+                },
+            );
+
             // `bytes` dropped here, when this closure returns.
         });
 

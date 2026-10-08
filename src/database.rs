@@ -896,21 +896,11 @@ impl JSDatabase {
                     return;
                 }
             };
-            let data_ptr = bytes.as_ptr();
-            let data_len = bytes.len();
-            // XXX: `OwnedData` requires a `sqlite3_malloc64` allocation and its
-            // Drop calls `sqlite3_free`, while `bytes` is a plain `Vec<u8>` that
-            // is also dropped when this closure returns — so this hands SQLite
-            // memory it must not free, and frees it twice. `deserialize_read_exact`
-            // is the rusqlite-blessed spelling (it mallocs through SQLite). Not
-            // touched here: it predates the worker refactor and needs its own fix.
-            let owned = unsafe {
-                rusqlite::serialize::OwnedData::from_raw_nonnull(
-                    std::ptr::NonNull::new_unchecked(data_ptr as *mut u8),
-                    data_len,
-                )
-            };
-            if let Err(e) = conn.deserialize("main", owned, false) {
+
+            // SQLite frees (and may realloc) the buffer it is handed, so it must
+            // be a sqlite3_malloc64 block: passing `bytes` crosses the allocator
+            // boundary and Rust frees it too -> STATUS_HEAP_CORRUPTION.
+            if let Err(e) = conn.deserialize_read_exact("main", &bytes[..], bytes.len(), false) {
                 reject_first_job(&job_rx, sqlite_err_msg(&e));
                 return;
             }
@@ -923,13 +913,17 @@ impl JSDatabase {
                 next_tx_id: 1u32,
             };
             run_worker_loop(job_rx, state);
+            // `bytes` dropped here, when this closure returns.
         });
-        let payload = DatabasePayload {
-            worker: Worker::new(worker_tx),
-            safe_integers,
-            strict: false,
-        };
-        JSDatabase::new_instance(ctx, payload)
+
+        JSDatabase::new_instance(
+            ctx,
+            DatabasePayload {
+                worker: Worker::new(worker_tx),
+                safe_integers,
+                strict: false,
+            },
+        )
     }
 
     #[zq_method(name = "loadExtension")]

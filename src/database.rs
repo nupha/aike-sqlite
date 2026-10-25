@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc::{sync_channel, Receiver},
+    sync::mpsc::{Receiver, sync_channel},
     thread,
 };
 
@@ -14,12 +14,12 @@ use zuqe_zapi::*;
 use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method, zq_static_method};
 
 use crate::{
+    SqlIter,
     transaction::{JSTransaction, Transaction},
     util::{
         build_changes, build_row, js_args_to_sqlite, row_values, sqlite_err_msg, throw_sqlite_error,
     },
     worker::Worker,
-    SqlIter,
 };
 
 // ── Job types for the worker ──
@@ -34,7 +34,6 @@ pub enum JobKind {
     QueryStart {
         sql: String,
         params: Vec<rusqlite::types::Value>,
-        tx_id: Option<u32>,
     },
     /// Fetch up to `max_rows` rows from an active query cursor in one job, so
     /// a scan costs one queue hop per batch instead of one per row.
@@ -83,6 +82,11 @@ pub enum JobKind {
 
 #[derive(Debug)]
 pub enum JobResult {
+    /// The statement was stashed in its queued transaction block: no reply was
+    /// sent and none may be — the caller's promise settles on replay, when the
+    /// statement really runs. Returned only so `process_job` has an answer to
+    /// hand back; it never reaches a reply channel or the JS side.
+    Deferred,
     Execute {
         changes: usize,
         last_insert_rowid: i64,
@@ -125,8 +129,9 @@ pub enum JobResult {
 
 /// Per-job one-shot reply channel: a zapi wake channel, so the worker's
 /// `send` wakes the parked event loop and the JS side never blocks on it.
-/// `None` for fire-and-forget (close, CancelQuery, and tx-queue replay jobs
-/// whose caller already got a synthetic result).
+/// `None` for fire-and-forget (close, CancelQuery) and — until replay — for a
+/// statement buffered in a queued transaction block, whose reply travels with
+/// the job and settles when that statement actually runs.
 #[derive(Debug)]
 pub struct Job {
     pub(crate) kind: JobKind,
@@ -243,8 +248,11 @@ fn run_worker_loop(rx: Receiver<Job>, mut state: WorkerState) {
             state.active_queries.remove(&query_id);
             continue;
         }
-        let reply = job.reply.take();
-        let result = process_job(&mut state, job);
+        // The reply is handed to process_job rather than sent here: a statement
+        // deferred into a queued block takes the channel with it, and only the
+        // replay (or the close that discards the block) settles its caller.
+        let mut reply = job.reply.take();
+        let result = process_job(&mut state, job, &mut reply);
         let closed = matches!(result, JobResult::Closed);
         if let Some(r) = reply {
             let _ = r.send(result);
@@ -255,11 +263,58 @@ fn run_worker_loop(rx: Receiver<Job>, mut state: WorkerState) {
     }
 }
 
-fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
+fn process_job(
+    state: &mut WorkerState,
+    mut job: Job,
+    reply: &mut Option<ZqWakeSender<JobResult>>,
+) -> JobResult {
+    // Autocommit statements are refused while a transaction owns the
+    // connection. Run bare, they would silently join that transaction — their
+    // fate tied to someone else's rollback — and SQLite gives no way to exempt
+    // a single statement from the open BEGIN. Explicit blocks keep their two
+    // lanes (queued ones defer, the active one runs), so a bare statement here
+    // is a mistake worth throwing on rather than absorbing.
+    if matches!(
+        job.kind,
+        JobKind::Execute { .. } | JobKind::QueryStart { .. } | JobKind::QueryOne { .. }
+    ) && job.tnx_id.is_none()
+        && state.active_tx.is_some()
+    {
+        return JobResult::Error(
+            "a transaction is active: autocommit statements are not allowed; \
+             run it on the transaction (db.begin()) or retry once it commits"
+                .to_string(),
+        );
+    }
+
+    // A statement whose transaction block is queued behind the active one is
+    // stashed there, not run: it keeps the reply channel, so its caller keeps
+    // waiting and settles on replay — never with a `changes: 0` the database
+    // did not produce, and never losing the error the replay discovers.
+    if matches!(job.kind, JobKind::Execute { .. } | JobKind::QueryOne { .. })
+        && let Some(id) = job.tnx_id
+        && state.active_tx != Some(id)
+        && let Some(i) = state.pending_tranxs.iter().position(|b| b.id == id)
+    {
+        job.reply = reply.take();
+        state.pending_tranxs[i].jobs.push_back(job);
+        return JobResult::Deferred;
+    }
+
     match job.kind {
-        JobKind::Execute { sql, params } => execute_statement(state, &sql, &params, job.tnx_id),
-        JobKind::QueryStart { sql, params, tx_id } => {
-            handle_query_start(state, &sql, &params, tx_id)
+        JobKind::Execute { sql, params } => execute_statement(state, &sql, &params),
+        // The cursor API is synchronous (worker.call): a queued block cannot
+        // hand back a cursor that only becomes real after promotion, and
+        // blocking the JS thread until then would deadlock the very commit
+        // that should promote it. Refuse instead.
+        JobKind::QueryStart { sql, params } => {
+            if is_queued_tx(state, job.tnx_id) {
+                JobResult::Error(
+                    "transaction is queued behind another; query it once it is active".to_string(),
+                )
+            } else {
+                handle_query_start(state, &sql, &params)
+            }
         }
         JobKind::FetchRows { query_id, max_rows } => handle_fetch_rows(state, query_id, max_rows),
         // Filtered out in the worker loop before reaching process_job.
@@ -268,7 +323,7 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
             rows: Vec::new(),
             exhausted: true,
         },
-        JobKind::QueryOne { sql, params } => handle_query_one(state, &sql, &params, job.tnx_id),
+        JobKind::QueryOne { sql, params } => handle_query_one(state, &sql, &params),
         JobKind::Begin { kind } => {
             let kind_str = kind.unwrap_or_else(|| "deferred".to_string());
             let tx_id = state.next_tx_id;
@@ -346,8 +401,27 @@ fn process_job(state: &mut WorkerState, job: Job) -> JobResult {
             }
         }
         JobKind::FileControl { cmd, val } => file_control_impl(&state.conn, cmd, val),
-        JobKind::Close => JobResult::Closed,
+        JobKind::Close => {
+            // Statements buffered in queued blocks can never run now: settle
+            // their callers instead of leaving those promises pending forever.
+            for tnx in state.pending_tranxs.drain(..) {
+                for mut job in tnx.jobs {
+                    if let Some(r) = job.reply.take() {
+                        let _ = r.send(JobResult::Error("database is closed".to_string()));
+                    }
+                }
+            }
+            JobResult::Closed
+        }
     }
+}
+
+/// True when `tx_id` names a block queued behind the active transaction.
+fn is_queued_tx(state: &WorkerState, tx_id: Option<u32>) -> bool {
+    let Some(id) = tx_id else {
+        return false;
+    };
+    state.active_tx != Some(id) && state.pending_tranxs.iter().any(|b| b.id == id)
 }
 
 fn file_control_impl(conn: &Connection, cmd: i32, val: i64) -> JobResult {
@@ -390,27 +464,7 @@ fn execute_statement(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
-    tx_id: Option<u32>,
 ) -> JobResult {
-    if state.active_tx != tx_id && tx_id.is_some() {
-        if let Some(block) = state
-            .pending_tranxs
-            .iter_mut()
-            .find(|b| b.id == tx_id.unwrap_or(0))
-        {
-            block.jobs.push_back(Job::new(
-                JobKind::Execute {
-                    sql: sql.to_string(),
-                    params: params.to_vec(),
-                },
-                tx_id,
-            ));
-            return JobResult::Execute {
-                changes: 0,
-                last_insert_rowid: 0,
-            };
-        }
-    }
     let mut stmt = match state.conn.prepare(sql) {
         Ok(s) => s,
         Err(e) => return JobResult::Error(sqlite_err_msg(&e)),
@@ -432,32 +486,7 @@ fn handle_query_start(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
-    tx_id: Option<u32>,
 ) -> JobResult {
-    // Check if query belongs to a pending transaction
-    if state.active_tx != tx_id && tx_id.is_some() {
-        if let Some(tnx) = state
-            .pending_tranxs
-            .iter_mut()
-            .find(|b| b.id == tx_id.unwrap_or(0))
-        {
-            tnx.jobs.push_back(Job::new(
-                JobKind::QueryStart {
-                    sql: sql.to_string(),
-                    params: params.to_vec(),
-                    tx_id,
-                },
-                tx_id,
-            ));
-            let query_id = state.next_query_id;
-            state.next_query_id += 1;
-            return JobResult::QueryStart {
-                query_id,
-                column_names: vec![],
-            };
-        }
-    }
-
     let query_id = state.next_query_id;
     state.next_query_id += 1;
 
@@ -576,27 +605,7 @@ fn handle_query_one(
     state: &mut WorkerState,
     sql: &str,
     params: &[rusqlite::types::Value],
-    tx_id: Option<u32>,
 ) -> JobResult {
-    if state.active_tx != tx_id && tx_id.is_some() {
-        if let Some(block) = state
-            .pending_tranxs
-            .iter_mut()
-            .find(|b| b.id == tx_id.unwrap_or(0))
-        {
-            block.jobs.push_back(Job::new(
-                JobKind::QueryOne {
-                    sql: sql.to_string(),
-                    params: params.to_vec(),
-                },
-                tx_id,
-            ));
-            return JobResult::QueryOne {
-                row: None,
-                column_names: vec![],
-            };
-        }
-    }
     let mut stmt = match state.conn.prepare(sql) {
         Ok(s) => s,
         Err(e) => return JobResult::Error(sqlite_err_msg(&e)),
@@ -627,8 +636,18 @@ fn promote_pending(state: &mut WorkerState) {
         let kind_str = tnx.kind.unwrap_or_else(|| "deferred".to_string());
         let _ = state.conn.execute_batch(&format!("BEGIN {kind_str}"));
         state.active_tx = Some(tnx.id);
-        for job in tnx.jobs {
-            let _ = process_job(state, job);
+        for mut job in tnx.jobs {
+            // Replay is where each buffered statement's own reply settles: the
+            // caller's promise stayed pending in the queue, and this is where
+            // the real changes — or the real error — arrive. The replay cannot
+            // defer again (this block is now the active one), so no reply
+            // channel is offered to process_job.
+            let reply = job.reply.take();
+            let mut no_reply = None;
+            let result = process_job(state, job, &mut no_reply);
+            if let Some(r) = reply {
+                let _ = r.send(result);
+            }
         }
     }
 }
@@ -767,17 +786,9 @@ impl JSDatabase {
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
         check_strict(ctx, &sql, &params, p.strict)?;
 
-        let result = p.worker.call(
-            ctx,
-            Job::new(
-                JobKind::QueryStart {
-                    sql,
-                    params,
-                    tx_id: None,
-                },
-                None,
-            ),
-        )?;
+        let result = p
+            .worker
+            .call(ctx, Job::new(JobKind::QueryStart { sql, params }, None))?;
 
         let (query_id, column_names) = match result {
             JobResult::QueryStart {

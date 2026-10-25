@@ -13,11 +13,13 @@ build:
 test: build
 	$(RUN) tests/crud.mjs
 	$(RUN) tests/transaction.mjs
+	$(RUN) tests/deferred_tx.mjs
 	$(RUN) tests/concurrent_cursors.mjs
 	$(RUN) tests/cursor_cancel.mjs
 	$(RUN) tests/features.mjs
 	$(RUN) tests/fts5.mjs
 	$(RUN) tests/vec.mjs
+	$(RUN) tests/deserialize.mjs
 
 clean:
 	mbx clean

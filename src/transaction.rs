@@ -94,14 +94,7 @@ impl JSTransaction {
         let sql = cc.arg(0).string_read_utf8(ctx)?;
         let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        let job = Job::new(
-            JobKind::QueryStart {
-                sql,
-                params,
-                tx_id: Some(p.inner.tx_id),
-            },
-            Some(p.inner.tx_id),
-        );
+        let job = Job::new(JobKind::QueryStart { sql, params }, Some(p.inner.tx_id));
         let result = p.inner.worker.call(ctx, job)?;
 
         let (query_id, column_names) = match result {

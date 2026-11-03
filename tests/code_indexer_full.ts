@@ -1,28 +1,29 @@
 /**
  * code_indexer_full.ts — 代码库启发式索引（完整版）
- * 
+ *
  * 三层索引架构：
  *   1. 函数级：单个函数的功能描述
  *   2. 模块级：整个文件/模块解决什么问题
  *   3. 架构级：项目的技术栈、设计模式、依赖关系
- * 
+ *
  * 用法：
  *   AIKE_LIB_PATH=../aike-sqlite/target/debug \
- *   ../aike/target/debug/aike -m code_indexer_full.ts ~/devel/zhuque index
- *   
+ *   aike -m code_indexer_full.ts ~/devel/zhuque index
+ *
  *   AIKE_LIB_PATH=../aike-sqlite/target/debug \
- *   ../aike/target/debug/aike -m code_indexer_full.ts ~/devel/zhuque search "如何实现GC"
+ *   aike -m code_indexer_full.ts ~/devel/zhuque search "如何实现GC"
  */
 
-import { Database } from "./sqlite.aike";
 import * as fs from "fs";
 import * as llama from "llama";
+import { Database } from "./sqlite.aike";
 
 // ============================================================================
 // 配置
 // ============================================================================
 
-const MODEL_PATH = "/Users/johnray/workspace/demo_llm/models/qwen35/Qwen3.5-4B-Q4_K_M.gguf";
+const MODEL_PATH =
+  "/Users/johnray/workspace/demo_llm/models/qwen35/Qwen3.5-4B-Q4_K_M.gguf";
 const SKIP_DIRS = ["node_modules", "target", ".git", "dist", "build"];
 const PROJECT_PATH = process.argv[2] || "~/devel/zhuque";
 const DB_PATH = `${PROJECT_PATH}/.code_index.db`;
@@ -49,7 +50,7 @@ console.log(`Embedding dimension: ${DIM}`);
 // 用 LLM 读代码，生成"这段代码做什么"的自然语言描述
 //
 // import { LlmClient } from "ai";
-// 
+//
 // const llm = new LlmClient({
 //   baseUrl: process.env.LLM_BASE_URL || "http://localhost:11434/v1",
 //   apiKey: process.env.LLM_API_KEY || "ollama",
@@ -73,33 +74,33 @@ console.log(`Embedding dimension: ${DIM}`);
 //   filePath: string
 // ): Promise<string> {
 //   const prompt = `你是一个代码分析专家。请用一句话描述以下代码的功能。
-// 
+//
 // 文件: ${filePath}
 // 类型: ${kind}
 // 名称: ${name}
 // 签名: ${signature}
-// 
+//
 // 代码:
 // \`\`\`
 // ${code.slice(0, 1000)}
 // \`\`\`
-// 
+//
 // 要求：
 // 1. 用中文回答
 // 2. 只输出一句话描述
 // 3. 描述要具体，说明这段代码"做什么"
 // 4. 例如："解析 JSON 字符串并返回解析后的对象"
-// 
+//
 // 描述：`;
-// 
+//
 //   const response = await llm.chatOnce({
 //     messages: [{ role: "user", content: prompt }],
 //   });
-// 
-//   return response.choices[0]?.message?.content?.trim() || 
+//
+//   return response.choices[0]?.message?.content?.trim() ||
 //          generateFunctionDescFallback(name, kind, signature);
 // }
-// 
+//
 // /**
 //  * 模块级描述：用 LLM 分析整个文件，生成"这个模块解决什么问题"
 //  */
@@ -109,36 +110,36 @@ console.log(`Embedding dimension: ${DIM}`);
 //   functions: Array<{name: string, description: string}>
 // ): Promise<string> {
 //   const funcList = functions.map(f => `- ${f.name}: ${f.description}`).join("\n");
-//   
+//
 //   const prompt = `你是一个代码架构专家。请分析以下代码文件，生成模块描述。
-// 
+//
 // 文件: ${filePath}
-// 
+//
 // 文件中的函数：
 // ${funcList}
-// 
+//
 // 文件内容（前2000字符）：
 // \`\`\`
 // ${fileContent.slice(0, 2000)}
 // \`\`\`
-// 
+//
 // 要求：
 // 1. 用中文回答
 // 2. 描述这个模块"解决什么问题"
 // 3. 说明它的"核心职责"和"设计意图"
 // 4. 说明它在整个项目中的"位置和作用"
 // 5. 例如："这个模块实现了 JavaScript 引擎的字节码编译器，将 AST 转换为可执行的字节码指令"
-// 
+//
 // 描述：`;
-// 
+//
 //   const response = await llm.chatOnce({
 //     messages: [{ role: "user", content: prompt }],
 //   });
-// 
-//   return response.choices[0]?.message?.content?.trim() || 
+//
+//   return response.choices[0]?.message?.content?.trim() ||
 //          filePath.split("/").pop() || "";
 // }
-// 
+//
 // /**
 //  * 架构级描述：用 LLM 分析整个项目，生成架构概览
 //  */
@@ -149,48 +150,48 @@ console.log(`Embedding dimension: ${DIM}`);
 // ): Promise<string> {
 //   const moduleList = modules.map(m => `- ${m.path}: ${m.description}`).join("\n");
 //   const depList = dependencies.join(", ");
-//   
+//
 //   const prompt = `你是一个软件架构专家。请分析以下项目，生成架构描述。
-// 
+//
 // 项目路径: ${projectPath}
 // 依赖: ${depList}
-// 
+//
 // 模块列表：
 // ${moduleList}
-// 
+//
 // 要求：
 // 1. 用中文回答
 // 2. 描述这个项目"解决什么问题"
 // 3. 说明它的"整体架构"和"核心设计"
 // 4. 说明"主要的技术栈和设计模式"
 // 5. 例如："这是一个 JavaScript 引擎，采用分层架构：解析器→字节码编译器→虚拟机。使用 Rust 编写，支持 GC、异步、模块系统"
-// 
+//
 // 架构描述：`;
-// 
+//
 //   const response = await llm.chatOnce({
 //     messages: [{ role: "user", content: prompt }],
 //   });
-// 
+//
 //   return response.choices[0]?.message?.content?.trim() || "";
 // }
-// 
+//
 // /**
 //  * 意图查询增强：用 LLM 理解用户意图，生成更好的搜索词
 //  */
 // async function enhanceQuery(userQuery: string): Promise<string[]> {
 //   const prompt = `你是一个搜索专家。用户想在代码库中查找类似实现。
-// 
+//
 // 用户意图: "${userQuery}"
-// 
+//
 // 请生成 3-5 个相关的搜索关键词/短语，用逗号分隔。
 // 例如：用户说"如何实现GC"，你输出："垃圾回收,内存管理,GC,自动内存释放,内存回收"
-// 
+//
 // 搜索词：`;
-// 
+//
 //   const response = await llm.chatOnce({
 //     messages: [{ role: "user", content: prompt }],
 //   });
-// 
+//
 //   const text = response.choices[0]?.message?.content?.trim() || userQuery;
 //   return text.split(/[,，]/).map(s => s.trim()).filter(Boolean);
 // }
@@ -202,13 +203,17 @@ console.log(`Embedding dimension: ${DIM}`);
 function generateFunctionDescFallback(
   name: string,
   kind: string,
-  signature: string
+  signature: string,
 ): string {
   let desc = `${kind} ${name}`;
-  
+
   const nameLower = name.toLowerCase();
-  
-  if (nameLower.includes("create") || nameLower.includes("new") || nameLower.includes("build")) {
+
+  if (
+    nameLower.includes("create") ||
+    nameLower.includes("new") ||
+    nameLower.includes("build")
+  ) {
     desc += "，用于创建或构建对象";
   } else if (nameLower.includes("parse") || nameLower.includes("analyze")) {
     desc += "，用于解析或分析数据";
@@ -227,27 +232,30 @@ function generateFunctionDescFallback(
   } else if (nameLower.includes("eval") || nameLower.includes("exec")) {
     desc += "，用于代码执行";
   }
-  
+
   if (signature.includes("async")) {
     desc += "，是异步操作";
   }
   if (signature.includes("pub")) {
     desc += "，是公开接口";
   }
-  
+
   return desc;
 }
 
-function generateModuleDescFallback(filePath: string, functions: string[]): string {
+function generateModuleDescFallback(
+  filePath: string,
+  functions: string[],
+): string {
   const fileName = filePath.split("/").pop() || "";
   const dirName = filePath.split("/").slice(-2, -1)[0] || "";
-  
+
   let desc = `模块 ${fileName}，位于 ${dirName}/ 目录`;
-  
+
   if (functions.length > 0) {
     desc += `，包含 ${functions.length} 个函数`;
   }
-  
+
   const nameLower = fileName.toLowerCase();
   if (nameLower.includes("gc") || nameLower.includes("garbage")) {
     desc += "，负责垃圾回收";
@@ -266,7 +274,7 @@ function generateModuleDescFallback(filePath: string, functions: string[]): stri
   } else if (nameLower.includes("function")) {
     desc += "，负责函数处理";
   }
-  
+
   return desc;
 }
 
@@ -279,11 +287,11 @@ function generateFunctionDescription(
   kind: string,
   signature: string,
   code: string,
-  filePath: string
+  filePath: string,
 ): string {
   // 【生产环境】调用 LLM
   // return await generateFunctionDescriptionLLM(name, kind, signature, code, filePath);
-  
+
   // 【演示环境】使用启发式
   return generateFunctionDescFallback(name, kind, signature);
 }
@@ -291,13 +299,16 @@ function generateFunctionDescription(
 function generateModuleDescription(
   filePath: string,
   fileContent: string,
-  functions: Array<{name: string, description: string}>
+  functions: Array<{ name: string; description: string }>,
 ): string {
   // 【生产环境】调用 LLM
   // return await generateModuleDescriptionLLM(filePath, fileContent, functions);
-  
+
   // 【演示环境】使用启发式
-  return generateModuleDescFallback(filePath, functions.map(f => f.name));
+  return generateModuleDescFallback(
+    filePath,
+    functions.map((f) => f.name),
+  );
 }
 
 // ============================================================================
@@ -368,10 +379,14 @@ try {
 async function scanRustFiles(dir: string): Promise<string[]> {
   const files: string[] = [];
   const entries = await fs.readDir(dir);
-  
+
   for (const entry of entries) {
-    if (entry.isDirectory && !SKIP_DIRS.includes(entry.name) && !entry.name.startsWith(".")) {
-      files.push(...await scanRustFiles(`${dir}/${entry.name}`));
+    if (
+      entry.isDirectory &&
+      !SKIP_DIRS.includes(entry.name) &&
+      !entry.name.startsWith(".")
+    ) {
+      files.push(...(await scanRustFiles(`${dir}/${entry.name}`)));
     } else if (entry.isFile && entry.name.endsWith(".rs")) {
       files.push(`${dir}/${entry.name}`);
     }
@@ -395,7 +410,7 @@ interface CodeBlock {
 function extractCodeBlocks(content: string): CodeBlock[] {
   const blocks: CodeBlock[] = [];
   const lines = content.split("\n");
-  
+
   let inBlock = false;
   let blockName = "";
   let blockKind = "";
@@ -403,10 +418,10 @@ function extractCodeBlocks(content: string): CodeBlock[] {
   let blockCode = "";
   let braceCount = 0;
   let startLine = 0;
-  
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    
+
     const funcMatch = line.match(/^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)/);
     if (funcMatch && !inBlock) {
       inBlock = true;
@@ -417,7 +432,7 @@ function extractCodeBlocks(content: string): CodeBlock[] {
       braceCount = 0;
       startLine = i + 1;
     }
-    
+
     const structMatch = line.match(/^(?:pub\s+)?struct\s+(\w+)/);
     if (structMatch && !inBlock) {
       inBlock = true;
@@ -428,15 +443,15 @@ function extractCodeBlocks(content: string): CodeBlock[] {
       braceCount = 0;
       startLine = i + 1;
     }
-    
+
     if (inBlock) {
       braceCount += (line.match(/{/g) || []).length;
       braceCount -= (line.match(/}/g) || []).length;
-      
+
       if (!funcMatch && !structMatch) {
         blockCode += line + "\n";
       }
-      
+
       if (braceCount <= 0 && blockCode.includes("{")) {
         blocks.push({
           name: blockName,
@@ -451,7 +466,7 @@ function extractCodeBlocks(content: string): CodeBlock[] {
       }
     }
   }
-  
+
   return blocks;
 }
 
@@ -463,33 +478,34 @@ async function indexProject(projectPath: string): Promise<void> {
   console.log(`\n🔍 扫描项目: ${projectPath}`);
   const files = await scanRustFiles(projectPath);
   console.log(`📁 找到 ${files.length} 个 Rust 文件\n`);
-  
+
   let totalFunctions = 0;
   let totalModules = 0;
-  const allModules: Array<{path: string, description: string}> = [];
-  
+  const allModules: Array<{ path: string; description: string }> = [];
+
   // 第一层：函数级索引
   console.log("📝 第一层：函数级索引");
   for (let i = 0; i < Math.min(files.length, 100); i++) {
     const file = files[i];
     const content = await fs.readText(file);
     const relativePath = file.replace(projectPath + "/", "");
-    
+
     const blocks = extractCodeBlocks(content);
-    const functionDescriptions: Array<{name: string, description: string}> = [];
-    
+    const functionDescriptions: Array<{ name: string; description: string }> =
+      [];
+
     for (const block of blocks) {
       const description = generateFunctionDescription(
         block.name,
         block.kind,
         block.signature,
         block.code,
-        relativePath
+        relativePath,
       );
-      
+
       const embedText = `${block.kind} ${block.name}: ${description}`;
       const embedding = engine.embed(embedText);
-      
+
       await db.execute(
         "INSERT INTO code_blocks (file_path, name, kind, description, code, embedding) VALUES (?, ?, ?, ?, ?, ?)",
         relativePath,
@@ -497,65 +513,70 @@ async function indexProject(projectPath: string): Promise<void> {
         block.kind,
         description,
         block.code.slice(0, 2000),
-        JSON.stringify(embedding)
+        JSON.stringify(embedding),
       );
-      
+
       functionDescriptions.push({ name: block.name, description });
       totalFunctions++;
     }
-    
+
     // 第二层：模块级索引
     if (blocks.length > 0) {
       const moduleDescription = generateModuleDescription(
         relativePath,
         content,
-        functionDescriptions
+        functionDescriptions,
       );
-      
+
       const moduleEmbedText = `模块 ${relativePath}: ${moduleDescription}`;
       const moduleEmbedding = engine.embed(moduleEmbedText);
-      
+
       await db.execute(
         "INSERT INTO module_index (file_path, module_name, description, function_count, functions, embedding) VALUES (?, ?, ?, ?, ?, ?)",
         relativePath,
         relativePath.split("/").pop() || "",
         moduleDescription,
         blocks.length,
-        functionDescriptions.map(f => f.name).join(", "),
-        JSON.stringify(moduleEmbedding)
+        functionDescriptions.map((f) => f.name).join(", "),
+        JSON.stringify(moduleEmbedding),
       );
-      
+
       allModules.push({ path: relativePath, description: moduleDescription });
       totalModules++;
     }
-    
+
     if ((i + 1) % 10 === 0) {
-      console.log(`  [${i + 1}/${files.length}] 已处理 ${relativePath.split("/").pop()}`);
+      console.log(
+        `  [${i + 1}/${files.length}] 已处理 ${relativePath.split("/").pop()}`,
+      );
     }
   }
-  
+
   // 第三层：架构级索引
   console.log("\n🏗️ 第三层：架构级索引");
   const projectName = projectPath.split("/").pop() || "";
-  
+
   // 简单的架构描述生成
   const techStack = ["Rust", "JavaScript Engine", "Bytecode VM", "GC"];
   const archDescription = `项目 ${projectName}，${allModules.length} 个模块，${totalFunctions} 个函数。这是一个用 Rust 编写的 JavaScript 引擎，包含解析器、字节码编译器、虚拟机运行时和垃圾回收器。`;
-  
+
   const archEmbedText = `项目 ${projectName}: ${archDescription}`;
   const archEmbedding = engine.embed(archEmbedText);
-  
+
   await db.execute(
     "INSERT INTO architecture_index (project_path, project_name, description, tech_stack, modules, dependencies, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)",
     projectPath,
     projectName,
     archDescription,
     techStack.join(", "),
-    allModules.slice(0, 20).map(m => m.path).join(", "),
+    allModules
+      .slice(0, 20)
+      .map((m) => m.path)
+      .join(", "),
     "",
-    JSON.stringify(archEmbedding)
+    JSON.stringify(archEmbedding),
   );
-  
+
   console.log(`\n✅ 索引完成！`);
   console.log(`   函数级: ${totalFunctions} 个`);
   console.log(`   模块级: ${totalModules} 个`);
@@ -580,9 +601,9 @@ interface SearchResult {
 }
 
 async function searchByIntent(
-  query: string, 
+  query: string,
   level: "function" | "module" | "architecture" | "all" = "all",
-  limit: number = 5
+  limit: number = 5,
 ): Promise<{
   functions: SearchResult[];
   modules: SearchResult[];
@@ -594,7 +615,7 @@ async function searchByIntent(
     modules: SearchResult[];
     architecture: SearchResult[];
   } = { functions: [], modules: [], architecture: [] };
-  
+
   // 搜索函数级
   if (level === "function" || level === "all") {
     for await (const row of db.query<SearchResult>(
@@ -604,7 +625,7 @@ async function searchByIntent(
        ORDER BY distance 
        LIMIT ?`,
       JSON.stringify(queryVec),
-      limit
+      limit,
     )) {
       results.functions.push({
         ...row,
@@ -612,7 +633,7 @@ async function searchByIntent(
       });
     }
   }
-  
+
   // 搜索模块级
   if (level === "module" || level === "all") {
     for await (const row of db.query<SearchResult>(
@@ -622,12 +643,12 @@ async function searchByIntent(
        ORDER BY distance 
        LIMIT ?`,
       JSON.stringify(queryVec),
-      limit
+      limit,
     )) {
       results.modules.push(row);
     }
   }
-  
+
   // 搜索架构级
   if (level === "architecture" || level === "all") {
     for await (const row of db.query<SearchResult>(
@@ -637,12 +658,12 @@ async function searchByIntent(
        ORDER BY distance 
        LIMIT ?`,
       JSON.stringify(queryVec),
-      limit
+      limit,
     )) {
       results.architecture.push(row);
     }
   }
-  
+
   return results;
 }
 
@@ -672,32 +693,40 @@ function printUsage() {
 
 async function main() {
   const args = process.argv.slice(2);
-  
+
   if (args.length < 2) {
     printUsage();
     process.exit(1);
   }
-  
+
   const command = args[1];
-  
+
   switch (command) {
     case "index":
       await indexProject(PROJECT_PATH);
       break;
-      
+
     case "search": {
-      const query = args.slice(2).filter(a => !["function", "module", "architecture", "all"].includes(a)).join(" ");
-      const level = args.find(a => ["function", "module", "architecture", "all"].includes(a)) as any || "all";
-      
+      const query = args
+        .slice(2)
+        .filter(
+          (a) => !["function", "module", "architecture", "all"].includes(a),
+        )
+        .join(" ");
+      const level =
+        (args.find((a) =>
+          ["function", "module", "architecture", "all"].includes(a),
+        ) as any) || "all";
+
       if (!query) {
         console.error("❌ 请提供搜索查询");
         process.exit(1);
       }
-      
+
       console.log(`\n🔍 搜索意图: "${query}" (层级: ${level})`);
-      
+
       const results = await searchByIntent(query, level, 5);
-      
+
       // 显示函数级结果
       if (results.functions.length > 0) {
         console.log(`\n📋 函数级结果 (${results.functions.length} 个)：\n`);
@@ -713,7 +742,7 @@ async function main() {
           console.log("");
         }
       }
-      
+
       // 显示模块级结果
       if (results.modules.length > 0) {
         console.log(`\n📦 模块级结果 (${results.modules.length} 个)：\n`);
@@ -728,7 +757,7 @@ async function main() {
           console.log("");
         }
       }
-      
+
       // 显示架构级结果
       if (results.architecture.length > 0) {
         console.log(`\n🏗️ 架构级结果 (${results.architecture.length} 个)：\n`);
@@ -741,13 +770,17 @@ async function main() {
           console.log("");
         }
       }
-      
-      if (results.functions.length === 0 && results.modules.length === 0 && results.architecture.length === 0) {
+
+      if (
+        results.functions.length === 0 &&
+        results.modules.length === 0 &&
+        results.architecture.length === 0
+      ) {
         console.log("\n未找到结果，请先运行 index 命令");
       }
       break;
     }
-    
+
     default:
       console.error(`❌ 未知命令: ${command}`);
       printUsage();
@@ -766,7 +799,7 @@ main()
     console.log("Done.");
     process.exit(0);
   })
-  .catch(err => {
+  .catch((err) => {
     console.error("❌ 错误:", err);
     engine.dispose();
     db.close();

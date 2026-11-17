@@ -9,7 +9,7 @@ mod worker;
 
 pub(crate) use iter::SqlIter;
 
-use zuqe_zapi_macros::zq_module;
+use zuqe_zapi::macros::zq_module;
 
 // Register sqlite-vec extension at module load time
 fn init_sqlite_vec() {

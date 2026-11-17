@@ -1,6 +1,6 @@
 [package]
 name = "aike_sqlite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [lib]
@@ -8,8 +8,7 @@ name = "sqlite"
 crate-type = ["cdylib"]
 
 [dependencies]
-zuqe_zapi = "0.4.0"
-zuqe_zapi_macros = "0.4.0"
+zuqe_zapi = "0.6.0"
 rusqlite = { version = "0.40", features = [
     "bundled",
     "vtab",

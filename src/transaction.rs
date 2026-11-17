@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
-use zuqe_zapi::*;
-use zuqe_zapi_macros::{zq_class, zq_class_impl, zq_method};
+use zuqe_zapi::{
+    macros::{zq_class, zq_class_impl, zq_method},
+    *,
+};
 
 use crate::{
     database::{Job, JobKind, JobResult},
@@ -41,10 +43,14 @@ impl ZqGcTrace for Transaction {
     fn trace(&self, _ctx: &mut ZqGcTraceCtx) {}
 }
 
-/// Fetch the `this` payload. A committed/rolled-back transaction has no
-/// payload (taken by commit()/rollback()), so any further method throws.
-fn get_trnx_payload<'a>(ctx: ZqCtx<'a>, this: &ZqValue<'a>) -> Result<&'a Transaction, ZqError> {
-    JSTransaction::payload(ctx, *this).ok_or_else(|| ctx.throw_type("transaction is closed"))
+/// Runs `f` against the `this` payload. A committed/rolled-back transaction has
+/// no payload (taken by commit()/rollback()), so any further method throws.
+fn with_trnx_payload<'a, R>(
+    ctx: ZqCtx<'a>,
+    this: ZqValue<'a>,
+    f: impl FnOnce(&Transaction) -> Result<R, ZqError>,
+) -> Result<R, ZqError> {
+    JSTransaction::with_payload(this, f).ok_or_else(|| ctx.throw_type("transaction is closed"))?
 }
 
 #[zq_class(name = "Transaction", payload = Transaction)]
@@ -59,88 +65,88 @@ impl JSTransaction {
 
     #[zq_method]
     fn execute<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = get_trnx_payload(ctx, &cc.this())?;
+        with_trnx_payload(ctx, cc.this(), |p| {
+            if cc.is_empty() {
+                return Err(ctx.throw_type("`sql` is required"));
+            }
 
-        if cc.is_empty() {
-            return Err(ctx.throw_type("`sql` is required"));
-        }
+            let sql = cc.arg(0).string_read_utf8(ctx)?;
+            let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        let sql = cc.arg(0).string_read_utf8(ctx)?;
-        let params = js_args_to_sqlite(ctx, &cc, 1)?;
+            let job = Job::new(JobKind::Execute { sql, params }, Some(p.inner.tx_id));
 
-        let job = Job::new(JobKind::Execute { sql, params }, Some(p.inner.tx_id));
-
-        let safe_integers = p.inner.safe_integers;
-        p.inner
-            .worker
-            .promise(ctx, job, move |cx, result| match result {
-                JobResult::Execute {
-                    changes,
-                    last_insert_rowid,
-                } => build_changes(cx, changes, last_insert_rowid, safe_integers),
-                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-                _ => Err(cx.throw_type("unexpected result type")),
-            })
+            let safe_integers = p.inner.safe_integers;
+            p.inner
+                .worker
+                .promise(ctx, job, move |cx, result| match result {
+                    JobResult::Execute {
+                        changes,
+                        last_insert_rowid,
+                    } => build_changes(cx, changes, last_insert_rowid, safe_integers),
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                })
+        })
     }
 
     #[zq_method]
     fn query<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = get_trnx_payload(ctx, &cc.this())?;
-
-        if cc.is_empty() {
-            return Err(ctx.throw_type("`sql` is required"));
-        }
-
-        let sql = cc.arg(0).string_read_utf8(ctx)?;
-        let params = js_args_to_sqlite(ctx, &cc, 1)?;
-
-        let job = Job::new(JobKind::QueryStart { sql, params }, Some(p.inner.tx_id));
-        let result = p.inner.worker.call(ctx, job)?;
-
-        let (query_id, column_names) = match result {
-            JobResult::QueryStart {
-                query_id,
-                column_names,
-            } => (query_id, column_names),
-            JobResult::Error(e) => return Err(ctx.throw_type(&e)),
-            _ => {
-                return Err(ctx.throw_type("unexpected result type"));
+        with_trnx_payload(ctx, cc.this(), |p| {
+            if cc.is_empty() {
+                return Err(ctx.throw_type("`sql` is required"));
             }
-        };
 
-        let safe_integers = p.inner.safe_integers;
-        ctx.new_async_iterator(SqlIter::new(
-            query_id,
-            p.inner.worker.clone(),
-            column_names,
-            safe_integers,
-        ))
+            let sql = cc.arg(0).string_read_utf8(ctx)?;
+            let params = js_args_to_sqlite(ctx, &cc, 1)?;
+
+            let job = Job::new(JobKind::QueryStart { sql, params }, Some(p.inner.tx_id));
+            let result = p.inner.worker.call(ctx, job)?;
+
+            let (query_id, column_names) = match result {
+                JobResult::QueryStart {
+                    query_id,
+                    column_names,
+                } => (query_id, column_names),
+                JobResult::Error(e) => return Err(ctx.throw_type(&e)),
+                _ => {
+                    return Err(ctx.throw_type("unexpected result type"));
+                }
+            };
+
+            let safe_integers = p.inner.safe_integers;
+            ctx.new_async_iterator(SqlIter::new(
+                query_id,
+                p.inner.worker.clone(),
+                column_names,
+                safe_integers,
+            ))
+        })
     }
 
     #[zq_method]
     fn queryOne<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = get_trnx_payload(ctx, &cc.this())?;
+        with_trnx_payload(ctx, cc.this(), |p| {
+            if cc.is_empty() {
+                return Err(ctx.throw_type("`sql` is required"));
+            }
 
-        if cc.is_empty() {
-            return Err(ctx.throw_type("`sql` is required"));
-        }
+            let sql = cc.arg(0).string_read_utf8(ctx)?;
+            let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-        let sql = cc.arg(0).string_read_utf8(ctx)?;
-        let params = js_args_to_sqlite(ctx, &cc, 1)?;
+            let job = Job::new(JobKind::QueryOne { sql, params }, Some(p.inner.tx_id));
 
-        let job = Job::new(JobKind::QueryOne { sql, params }, Some(p.inner.tx_id));
-
-        let safe_integers = p.inner.safe_integers;
-        p.inner
-            .worker
-            .promise(ctx, job, move |cx, result| match result {
-                JobResult::QueryOne { row, column_names } => match row {
-                    Some(values) => util::build_row(cx, &column_names, &values, safe_integers),
-                    None => Ok(ZqValue::null()),
-                },
-                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-                _ => Err(cx.throw_type("unexpected result type")),
-            })
+            let safe_integers = p.inner.safe_integers;
+            p.inner
+                .worker
+                .promise(ctx, job, move |cx, result| match result {
+                    JobResult::QueryOne { row, column_names } => match row {
+                        Some(values) => util::build_row(cx, &column_names, &values, safe_integers),
+                        None => Ok(ZqValue::null()),
+                    },
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                })
+        })
     }
 
     /// Single body dispatched to both JS names by magic: 0 = commit, 1 =
@@ -175,23 +181,23 @@ impl JSTransaction {
 
     #[zq_method]
     fn savepoint<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let p = get_trnx_payload(ctx, &cc.this())?;
+        with_trnx_payload(ctx, cc.this(), |p| {
+            let savepoint_name = format!("sp_{}", p.inner.tx_id);
 
-        let savepoint_name = format!("sp_{}", p.inner.tx_id);
+            let job = Job::new(
+                JobKind::Savepoint {
+                    name: savepoint_name.clone(),
+                },
+                Some(p.inner.tx_id),
+            );
 
-        let job = Job::new(
-            JobKind::Savepoint {
-                name: savepoint_name.clone(),
-            },
-            Some(p.inner.tx_id),
-        );
+            let _ = p.inner.worker.call(ctx, job)?;
 
-        let _ = p.inner.worker.call(ctx, job)?;
-
-        JSSavepoint::new_instance(
-            ctx,
-            Savepoint::new(savepoint_name, p.inner.worker.clone(), p.inner.tx_id),
-        )
+            JSSavepoint::new_instance(
+                ctx,
+                Savepoint::new(savepoint_name, p.inner.worker.clone(), p.inner.tx_id),
+            )
+        })
     }
 }
 
@@ -226,6 +232,16 @@ impl ZqGcTrace for Savepoint {
 #[zq_class(name = "Savepoint", payload = Savepoint, payload_no_gc)]
 pub struct JSSavepoint;
 
+/// Runs `f` against the `this` payload; a foreign instance throws instead of
+/// dereferencing it.
+fn with_savepoint_payload<'a, R>(
+    ctx: ZqCtx<'a>,
+    this: ZqValue<'a>,
+    f: impl FnOnce(&Savepoint) -> Result<R, ZqError>,
+) -> Result<R, ZqError> {
+    JSSavepoint::with_payload(this, f).ok_or_else(|| ctx.throw_type("not a Savepoint"))?
+}
+
 #[zq_class_impl]
 #[allow(non_snake_case)]
 impl JSSavepoint {
@@ -235,43 +251,41 @@ impl JSSavepoint {
 
     #[zq_method]
     fn rollback<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p = JSSavepoint::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Savepoint"))?;
+        with_savepoint_payload(ctx, cc.this(), |p| {
+            let job = Job::new(
+                JobKind::RollbackToSavepoint {
+                    name: p.inner.name.clone(),
+                },
+                Some(p.inner.tx_id),
+            );
 
-        let job = Job::new(
-            JobKind::RollbackToSavepoint {
-                name: p.inner.name.clone(),
-            },
-            Some(p.inner.tx_id),
-        );
-
-        p.inner
-            .worker
-            .promise(ctx, job, move |cx, result| match result {
-                JobResult::RollbackToSavepoint => Ok(ZqValue::undefined()),
-                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-                _ => Err(cx.throw_type("unexpected result type")),
-            })
+            p.inner
+                .worker
+                .promise(ctx, job, move |cx, result| match result {
+                    JobResult::RollbackToSavepoint => Ok(ZqValue::undefined()),
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                })
+        })
     }
 
     #[zq_method]
     fn release<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
-        let this = cc.this();
-        let p = JSSavepoint::payload(ctx, this).ok_or_else(|| ctx.throw_type("not a Savepoint"))?;
+        with_savepoint_payload(ctx, cc.this(), |p| {
+            let job = Job::new(
+                JobKind::ReleaseSavepoint {
+                    name: p.inner.name.clone(),
+                },
+                Some(p.inner.tx_id),
+            );
 
-        let job = Job::new(
-            JobKind::ReleaseSavepoint {
-                name: p.inner.name.clone(),
-            },
-            Some(p.inner.tx_id),
-        );
-
-        p.inner
-            .worker
-            .promise(ctx, job, move |cx, result| match result {
-                JobResult::ReleaseSavepoint => Ok(ZqValue::undefined()),
-                JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
-                _ => Err(cx.throw_type("unexpected result type")),
-            })
+            p.inner
+                .worker
+                .promise(ctx, job, move |cx, result| match result {
+                    JobResult::ReleaseSavepoint => Ok(ZqValue::undefined()),
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                })
+        })
     }
 }

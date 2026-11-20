@@ -212,10 +212,10 @@ impl ZqGcTrace for DatabasePayload {
 
 /// Deliver `msg` as the open/deserialize failure on the first queued job.
 fn reject_first_job(rx: &Receiver<Job>, msg: String) {
-    if let Ok(mut job) = rx.recv() {
-        if let Some(reply) = job.reply.take() {
-            let _ = reply.send(JobResult::Error(msg));
-        }
+    if let Ok(mut job) = rx.recv()
+        && let Some(reply) = job.reply.take()
+    {
+        let _ = reply.send(JobResult::Error(msg));
     }
 }
 
@@ -507,6 +507,13 @@ fn handle_query_start(
     // Safety: We Box the stmt to give it 'static lifetime, then get a raw pointer
     // to create the Rows iterator. The Box is stored in WorkerState and dropped
     // before Connection, so the borrow chain is valid on the same thread.
+    //
+    // The cast is what erases the lifetime: `Box::into_raw` yields a pointer to
+    // `Statement<'a>` borrowed from `state`, and `Box::from_raw` alone would infer
+    // that same `'a`, which cannot outlive the function. clippy's
+    // `unnecessary_cast` compares types with lifetimes elided and so calls it
+    // redundant; dropping it is a compile error (E0133/E0311).
+    #[allow(clippy::unnecessary_cast)]
     let mut stmt_box: Box<rusqlite::Statement<'static>> = unsafe {
         Box::from_raw(Box::into_raw(Box::new(stmt)) as *mut rusqlite::Statement<'static>)
     };
@@ -721,30 +728,33 @@ impl JSDatabase {
         if cc.len() > 1 {
             let opts = cc.arg(1);
             if !opts.is_undefined() {
-                if let Ok(v) = opts.get_property_str(ctx, "readonly") {
-                    if !v.is_undefined() && v.to_bool(ctx)? {
-                        flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
-                    }
+                if let Ok(v) = opts.get_property_str(ctx, "readonly")
+                    && !v.is_undefined()
+                    && v.to_bool(ctx)?
+                {
+                    flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
                 }
-                if let Ok(v) = opts.get_property_str(ctx, "readwrite") {
-                    if !v.is_undefined() && v.to_bool(ctx)? {
-                        flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
-                    }
+                if let Ok(v) = opts.get_property_str(ctx, "readwrite")
+                    && !v.is_undefined()
+                    && v.to_bool(ctx)?
+                {
+                    flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
                 }
-                if let Ok(v) = opts.get_property_str(ctx, "create") {
-                    if !v.is_undefined() && !v.to_bool(ctx)? {
-                        flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
-                    }
+                if let Ok(v) = opts.get_property_str(ctx, "create")
+                    && !v.is_undefined()
+                    && !v.to_bool(ctx)?
+                {
+                    flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
                 }
-                if let Ok(v) = opts.get_property_str(ctx, "safeIntegers") {
-                    if !v.is_undefined() {
-                        safe_integers = v.to_bool(ctx)?;
-                    }
+                if let Ok(v) = opts.get_property_str(ctx, "safeIntegers")
+                    && !v.is_undefined()
+                {
+                    safe_integers = v.to_bool(ctx)?;
                 }
-                if let Ok(v) = opts.get_property_str(ctx, "strict") {
-                    if !v.is_undefined() {
-                        strict = v.to_bool(ctx)?;
-                    }
+                if let Ok(v) = opts.get_property_str(ctx, "strict")
+                    && !v.is_undefined()
+                {
+                    strict = v.to_bool(ctx)?;
                 }
             }
         }

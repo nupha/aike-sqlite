@@ -89,5 +89,49 @@ await asyncTest("constraint error carries code", async () => {
   db.close();
 });
 
+// ── binding rejection names the binding ──
+// An unconvertible binding must say which argument it was: a bare
+// "cannot convert object to SQLite value" reads as a database fault.
+await asyncTest("binding rejection carries its index and type", async () => {
+  const db = new Database(":memory:");
+  await db.execute("CREATE TABLE t (a INTEGER, b TEXT, c REAL)");
+  class Profile { constructor() { this.name = "x"; } }
+  const message = async (sql, ...args) => {
+    try { await db.execute(sql, ...args); } catch (e) { return String(e); }
+    throw Error("expected a rejection");
+  };
+  const first = await message("INSERT INTO t VALUES (?)", new Profile());
+  eq(first.includes("binding #1"), true, first);
+  eq(first.includes("Profile"), true, first);
+  // The position must distinguish which argument was rejected.
+  const second = await message("INSERT INTO t VALUES (?,?,?)", 1, new Profile(), "z");
+  eq(second.includes("binding #2"), true, second);
+  const third = await message("INSERT INTO t VALUES (?,?,?)", 1, "y", new Map());
+  eq(third.includes("binding #3"), true, third);
+  eq(third.includes("Map"), true, third);
+  db.close();
+});
+
+await asyncTest("unconvertible bindings are still rejected", async () => {
+  const db = new Database(":memory:");
+  await db.execute("CREATE TABLE t (a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, f TEXT)");
+  for (const bad of [new Date(), new Map(), new TextEncoder(), Symbol("s"), () => 1, 42n]) {
+    let threw = false;
+    try { await db.execute("INSERT INTO t VALUES (?)", bad); } catch (e) { threw = true; }
+    eq(threw, true, String(bad));
+  }
+  // The accepted conversions stay as they were.
+  await db.execute("INSERT INTO t VALUES (?,?,?,?,?,?)",
+    "txt", 3.5, null, undefined, true, new Uint8Array([1, 2, 3]));
+  const row = await db.queryOne("SELECT a, f FROM t");
+  eq(row.a, "txt");
+  eq(row.f instanceof Uint8Array, true);
+  // An Array is converted to JSON text rather than rejected.
+  await db.execute("CREATE TABLE u (v TEXT)");
+  await db.execute("INSERT INTO u VALUES (?)", [1, 2, 3]);
+  eq((await db.queryOne("SELECT v FROM u WHERE v = '[1,2,3]'")).v, "[1,2,3]");
+  db.close();
+});
+
 if (fail === 0) console.log("ALL PASS (" + pass + " tests)");
 else { console.log(fail + " FAILURES (" + pass + " passed, " + fail + " failed)"); process.exit(1); }

@@ -4,9 +4,15 @@
 use zuqe_zapi::*;
 
 /// Convert a JS value to a rusqlite Value for binding.
+///
+/// `binding_no` is the value's 1-based position among the bindings (the SQL
+/// string is not a binding), and only reaches the rejection messages: an
+/// unconvertible value must say *which* argument it was, or the caller reads
+/// the failure as a database fault instead of a bad call.
 pub(crate) fn jsvalue_to_sqlite_value(
     ctx: ZqCtx,
     val: ZqValue,
+    binding_no: usize,
 ) -> Result<rusqlite::types::Value, ZqError> {
     match val.kind() {
         ZqValueType::Null | ZqValueType::Undefined => Ok(rusqlite::types::Value::Null),
@@ -39,14 +45,58 @@ pub(crate) fn jsvalue_to_sqlite_value(
                             let json_str = array_to_json_string(ctx, val)?;
                             Ok(rusqlite::types::Value::Text(json_str))
                         } else {
-                            Err(ctx.throw_type("cannot convert object to SQLite value"))
+                            throw_unconvertible(ctx, val, binding_no)
                         }
                     }
                 }
             }
         }
-        _ => Err(ctx.throw_type("cannot convert value to SQLite type")),
+        _ => throw_unconvertible(ctx, val, binding_no),
     }
+}
+
+/// The rejection shared by every arm that cannot convert: it names the binding's
+/// position and the value the caller actually passed, so the failure reads as a
+/// bad call rather than as a database fault.
+fn throw_unconvertible(
+    ctx: ZqCtx<'_>,
+    val: ZqValue<'_>,
+    binding_no: usize,
+) -> Result<rusqlite::types::Value, ZqError> {
+    Err(ctx.throw_type(&format!(
+        "binding #{binding_no} ({}) must be a SQLite value",
+        value_name(ctx, val)?
+    )))
+}
+
+/// Name a JS value for an error message: its `constructor.name` when it has one
+/// (`Profile`, `Date`, `Map`), otherwise its `typeof` (`symbol`, `function`).
+/// Reports the name the caller actually wrote, which is what makes a rejection
+/// recognizable.
+fn value_name(ctx: ZqCtx<'_>, val: ZqValue<'_>) -> Result<String, ZqError> {
+    let constructor = val.get_property_str(ctx, "constructor")?;
+    if !constructor.is_undefined() {
+        let name = constructor.get_property_str(ctx, "name")?;
+        if !name.is_undefined() {
+            let name_str = name.string_read_utf8(ctx)?;
+            if !name_str.is_empty() {
+                return Ok(name_str);
+            }
+        }
+    }
+    let kind_name = match val.kind() {
+        ZqValueType::Undefined => "undefined",
+        ZqValueType::Null => "null",
+        ZqValueType::Bool => "boolean",
+        ZqValueType::Number => "number",
+        ZqValueType::String => "string",
+        ZqValueType::Symbol => "symbol",
+        ZqValueType::Function => "function",
+        ZqValueType::Object => "object",
+        ZqValueType::BigInt => "bigint",
+        ZqValueType::Exception => "exception",
+    };
+    Ok(kind_name.to_string())
 }
 
 /// Convert multiple JS arguments to SQLite values for binding.
@@ -58,7 +108,7 @@ pub fn js_args_to_sqlite<'a>(
     let mut values = Vec::new();
     for i in start_idx..cc.len() {
         let val = cc.arg(i);
-        values.push(jsvalue_to_sqlite_value(ctx, val)?);
+        values.push(jsvalue_to_sqlite_value(ctx, val, i - start_idx + 1)?);
     }
     Ok(values)
 }

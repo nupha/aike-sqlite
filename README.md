@@ -416,7 +416,7 @@ db.close();
 ## Known limitations
 
 - `execute` / `query` / `queryOne` take a single statement; multi-statement strings are rejected (see Other semantics, 1).
-- Binding a `BigInt` throws `TypeError: cannot convert value to SQLite type` (the read direction, `safeIntegers`, works). To store an integer beyond 2^53, pass a string and `CAST(? AS INTEGER)`.
+- Binding a `BigInt` throws `TypeError: binding #1 (BigInt) must be a SQLite value` (the read direction, `safeIntegers`, works). To store an integer beyond 2^53, pass a string and `CAST(? AS INTEGER)`.
 - `strict` validates only the number of `?` placeholders against the binding count; named parameters (`$`, `:`, `@`) are not matched by name.
 - Do not write `db.execute("BEGIN")` / `"COMMIT"` by hand to bypass `begin()`: the worker's `active_tx` cannot see it, so a later `db.begin()` would issue `BEGIN` inside a transaction and fail. The bare `BEGIN` in `tests/deserialize.mjs` is only a bulk-insert speed-up on a private in-memory database.
 - A `serialize` → `deserialize` round trip works for `:memory:` and DELETE-journal databases; the image of a **WAL-mode file database** fails with `code=14; unable to open database file`.

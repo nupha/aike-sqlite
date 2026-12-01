@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc::{Receiver, sync_channel},
+    sync::mpsc::{Receiver, channel},
     thread,
 };
 
@@ -104,7 +104,6 @@ pub enum JobResult {
     /// `max_rows` the caller asked for, which is what keeps a scan's
     /// queue-hop count proportional to batches, not rows.
     Rows {
-        query_id: u64,
         rows: Vec<Vec<rusqlite::types::Value>>,
         exhausted: bool,
     },
@@ -289,12 +288,26 @@ fn process_job(
         );
     }
 
-    // A statement whose transaction block is queued behind the active one is
-    // stashed there, not run: it keeps the reply channel, so its caller keeps
-    // waiting and settles on replay — never with a `changes: 0` the database
-    // did not produce, and never losing the error the replay discovers.
-    if matches!(job.kind, JobKind::Execute { .. } | JobKind::QueryOne { .. })
-        && let Some(id) = job.tnx_id
+    // A statement belonging to a transaction block that is queued behind the
+    // active one is stashed there, not run: it keeps the reply channel, so its
+    // caller keeps waiting and settles on replay — never with a `changes: 0` the
+    // database did not produce, and never losing the error the replay discovers.
+    //
+    // Cursors and savepoints belong here too. Both used to be special-cased
+    // away from the queue: a cursor had to be built synchronously, and a
+    // savepoint was pushed straight at the connection (where it landed in the
+    // *previous* transaction). With every method now asynchronous the queue is
+    // the one place a block's work waits, so nothing has to be refused and
+    // nothing can land in the wrong transaction.
+    if matches!(
+        job.kind,
+        JobKind::Execute { .. }
+            | JobKind::QueryOne { .. }
+            | JobKind::QueryStart { .. }
+            | JobKind::Savepoint { .. }
+            | JobKind::ReleaseSavepoint { .. }
+            | JobKind::RollbackToSavepoint { .. }
+    ) && let Some(id) = job.tnx_id
         && state.active_tx != Some(id)
         && let Some(i) = state.pending_tranxs.iter().position(|b| b.id == id)
     {
@@ -305,23 +318,10 @@ fn process_job(
 
     match job.kind {
         JobKind::Execute { sql, params } => execute_statement(state, &sql, &params),
-        // The cursor API is synchronous (worker.call): a queued block cannot
-        // hand back a cursor that only becomes real after promotion, and
-        // blocking the JS thread until then would deadlock the very commit
-        // that should promote it. Refuse instead.
-        JobKind::QueryStart { sql, params } => {
-            if is_queued_tx(state, job.tnx_id) {
-                JobResult::Error(
-                    "transaction is queued behind another; query it once it is active".to_string(),
-                )
-            } else {
-                handle_query_start(state, &sql, &params)
-            }
-        }
+        JobKind::QueryStart { sql, params } => handle_query_start(state, &sql, &params),
         JobKind::FetchRows { query_id, max_rows } => handle_fetch_rows(state, query_id, max_rows),
         // Filtered out in the worker loop before reaching process_job.
-        JobKind::CancelQuery { query_id } => JobResult::Rows {
-            query_id,
+        JobKind::CancelQuery { .. } => JobResult::Rows {
             rows: Vec::new(),
             exhausted: true,
         },
@@ -416,14 +416,6 @@ fn process_job(
             JobResult::Closed
         }
     }
-}
-
-/// True when `tx_id` names a block queued behind the active transaction.
-fn is_queued_tx(state: &WorkerState, tx_id: Option<u32>) -> bool {
-    let Some(id) = tx_id else {
-        return false;
-    };
-    state.active_tx != Some(id) && state.pending_tranxs.iter().any(|b| b.id == id)
 }
 
 fn file_control_impl(conn: &Connection, cmd: i32, val: i64) -> JobResult {
@@ -603,7 +595,6 @@ fn handle_fetch_rows(state: &mut WorkerState, query_id: u64, max_rows: usize) ->
     match fetched.error {
         Some(e) => JobResult::Error(e),
         None => JobResult::Rows {
-            query_id,
             rows: fetched.rows,
             exhausted: fetched.spent,
         },
@@ -759,7 +750,7 @@ impl JSDatabase {
             }
         }
         let path_clone = path.clone();
-        let (worker_tx, job_rx) = sync_channel::<Job>(100);
+        let (worker_tx, job_rx) = channel::<Job>();
         thread::spawn(move || {
             worker_thread(job_rx, path_clone, flags);
         });
@@ -807,29 +798,17 @@ impl JSDatabase {
             let params = js_args_to_sqlite(ctx, &cc, 1)?;
             check_strict(ctx, &sql, &params, p.strict)?;
 
-            let result = p
-                .worker
-                .call(ctx, Job::new(JobKind::QueryStart { sql, params }, None))?;
-
-            let (query_id, column_names) = match result {
-                JobResult::QueryStart {
-                    query_id,
-                    column_names,
-                } => (query_id, column_names),
-                JobResult::Error(e) => {
-                    return Err(ctx.throw_type(&e));
-                }
-                _ => {
-                    return Err(ctx.throw_type("unexpected result type"));
-                }
-            };
-
+            // Nothing is sent to the worker here: the cursor starts on the
+            // first `next()`. Preparing now would mean waiting for the worker's
+            // reply on the JS thread, which stalls the event loop for as long
+            // as the worker is busy (see `SqlIter`).
             let safe_integers = p.safe_integers;
 
             ctx.new_async_iterator(SqlIter::new(
-                query_id,
                 p.worker.clone(),
-                column_names,
+                None,
+                sql,
+                params,
                 safe_integers,
             ))
         })
@@ -862,6 +841,9 @@ impl JSDatabase {
         })
     }
 
+    /// Start a transaction. Asynchronous like every other method: the worker
+    /// may be busy with an earlier statement, and waiting for it on the JS
+    /// thread is exactly the stall this module no longer has a primitive for.
     #[zq_method]
     fn begin<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo) -> Result<ZqValue<'a>, ZqError> {
         with_db_payload(ctx, cc.this(), |p| {
@@ -870,17 +852,20 @@ impl JSDatabase {
             } else {
                 None
             };
-            let result = p
-                .worker
-                .call(ctx, Job::new(JobKind::Begin { kind }, None))?;
-            match result {
-                JobResult::Begin { tx_id } => JSTransaction::new_instance(
-                    ctx,
-                    Transaction::new(tx_id, p.worker.clone(), p.safe_integers),
-                ),
-                JobResult::Error(e) => Err(throw_sqlite_error(ctx, e)),
-                _ => Err(ctx.throw_type("unexpected result type")),
-            }
+            let worker = p.worker.clone();
+            let safe_integers = p.safe_integers;
+            p.worker.promise(
+                ctx,
+                Job::new(JobKind::Begin { kind }, None),
+                move |cx, result| match result {
+                    JobResult::Begin { tx_id } => JSTransaction::new_instance(
+                        cx,
+                        Transaction::new(tx_id, worker, safe_integers),
+                    ),
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                },
+            )
         })
     }
 
@@ -917,7 +902,7 @@ impl JSDatabase {
         // deserialize has no options argument; match the constructor default.
         let safe_integers = false;
 
-        let (worker_tx, job_rx) = sync_channel::<Job>(100);
+        let (worker_tx, job_rx) = channel::<Job>();
         thread::spawn(move || {
             let mut conn = match Connection::open_in_memory() {
                 Ok(c) => c,

@@ -45,10 +45,10 @@ const tick = () => new Promise((r) => setTimeout(r, 50));
 await asyncTest("queued execute settles only after promotion", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
-  const a = db.begin();
+  const a = await db.begin();
   await a.execute("INSERT INTO t VALUES (0)");
 
-  const b = db.begin(); // a is still open → b is queued
+  const b = await db.begin(); // a is still open → b is queued
   let settled = false;
   const p = b.execute("INSERT INTO t VALUES (1)").then((r) => {
     settled = true;
@@ -77,8 +77,8 @@ await asyncTest("queued execute settles only after promotion", async () => {
 await asyncTest("queued queryOne settles with the real row", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
-  const a = db.begin();
-  const b = db.begin(); // queued
+  const a = await db.begin();
+  const b = await db.begin(); // queued
 
   const exec = b.execute("INSERT INTO t VALUES (7)"); // buffered
   const p = b.queryOne("SELECT id FROM t WHERE id = 7"); // buffered behind it
@@ -105,9 +105,9 @@ await asyncTest("queued queryOne settles with the real row", async () => {
 await asyncTest("queued statement error reaches the caller", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
-  const a = db.begin();
+  const a = await db.begin();
   await a.execute("INSERT INTO t VALUES (1)"); // holds id 1
-  const b = db.begin(); // queued
+  const b = await db.begin(); // queued
   const p = b.execute("INSERT INTO t VALUES (1)"); // duplicate on replay
 
   let err = null;
@@ -128,22 +128,28 @@ await asyncTest("queued statement error reaches the caller", async () => {
   db.close();
 });
 
-// ── 4. queued tx.query refuses instead of blocking the JS thread ──
-await asyncTest("queued tx.query throws at the call site", async () => {
+// ── 4. queued tx.query is buffered and promoted like execute ──
+await asyncTest("queued tx.query streams after promotion", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE q (id INTEGER)");
-  const a = db.begin();
-  const b = db.begin(); // queued
+  await db.execute("INSERT INTO q VALUES (1), (2)");
+  const a = await db.begin();
+  const b = await db.begin(); // queued
 
-  let msg = "";
-  try {
-    b.query("SELECT * FROM q");
-  } catch (e) {
-    msg = String(e);
-  }
-  eq(msg.includes("queued"), true, "explains why it refuses: " + msg);
+  // A lazily started cursor only touches the worker on first iteration, so it
+  // queues instead of being refused: nothing has to block to build it.
+  const iter = b.query("SELECT id FROM q ORDER BY id");
+  const collected = (async () => {
+    const ids = [];
+    for await (const row of iter) ids.push(row.id);
+    return ids;
+  })();
+  await tick();
+  await a.rollback(); // promotes b, and the buffered cursor with it
+  const ids = await collected;
+  eq(ids.join(","), "1,2", "queued cursor still delivered the block's rows");
 
-  await a.rollback();
+  await b.rollback();
   db.close();
 });
 
@@ -151,8 +157,8 @@ await asyncTest("queued tx.query throws at the call site", async () => {
 await asyncTest("db.close() rejects statements still queued", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE c (id INTEGER)");
-  const a = db.begin();
-  const b = db.begin(); // queued
+  const a = await db.begin();
+  const b = await db.begin(); // queued
   let err = null;
   b.execute("INSERT INTO c VALUES (1)").catch((e) => {
     err = String(e);
@@ -170,11 +176,11 @@ await asyncTest("db.close() rejects statements still queued", async () => {
 // A bare db.execute()/query()/queryOne() used to run *inside* the open
 // transaction: it looked successful, then vanished with that transaction's
 // rollback (SQLite exempts no single statement from the open BEGIN). Now it
-// throws — only statements tagged with a block (db.begin()) may run or queue.
+// throws — only statements tagged with a block (await db.begin()) may run or queue.
 await asyncTest("autocommit statements throw while a transaction is active", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE j (id INTEGER)");
-  const a = db.begin();
+  const a = await db.begin();
   await a.execute("INSERT INTO j VALUES (1)");
 
   const REFUSED = "transaction is active";
@@ -196,7 +202,10 @@ await asyncTest("autocommit statements throw while a transaction is active", asy
 
   let queryErr = "";
   try {
-    db.query("SELECT id FROM j");
+    // The cursor is lazy now: the refusal arrives on the first iteration,
+    // where every `for await` is already inside `try`.
+    for await (const _row of db.query("SELECT id FROM j")) {
+    }
   } catch (e) {
     queryErr = String(e);
   }
@@ -241,7 +250,7 @@ await asyncTest("Database execute/queryOne/query settle after execution", async 
 await asyncTest("active-tx execute settles after it ran", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE TABLE s (id INTEGER PRIMARY KEY)");
-  const tx = db.begin();
+  const tx = await db.begin();
   const r = await tx.execute("INSERT INTO s VALUES (1)");
   eq(r.changes, 1, "settle carries the real changes");
 

@@ -21,78 +21,141 @@ use crate::{
 /// the JS thread waits at most once per batch.
 const BATCH_ROWS: usize = 64;
 
+/// Where the cursor is in its lifecycle.
+enum Phase {
+    /// `QueryStart` has not been answered yet. The statement is prepared on the
+    /// worker's first chance — that is what makes `db.query()` a plain handle
+    /// instead of a blocking call.
+    Starting,
+    /// The cursor exists on the worker; batches are pulled from it.
+    Streaming { query_id: u64 },
+    /// Rows are exhausted (or the cursor broke) — nothing more will come.
+    Done,
+}
+
 /// Lazy async iterator that pulls rows from the worker thread in batches.
 ///
-/// `next` never blocks the JS thread: while the worker's reply is still in
-/// flight it returns [`AsyncIterResult::Wait`], and the reply's send wakes the
-/// loop, which re-enters `next` on the next tick.
+/// Nothing is sent to the worker until the first `next()`. `db.query()` used to
+/// prepare the statement synchronously so a bad-SQL error surfaced at the call
+/// site; that required blocking the JS thread on the worker's reply, which
+/// stalls the event loop for as long as the worker is busy with anything else.
+/// Preparing lazily costs only the call-site error — the same error now rejects
+/// the first `next()`, which every caller reaches anyway inside `for await`.
+///
+/// `next` never blocks: while a reply is in flight it returns
+/// [`AsyncIterResult::Wait`], and the reply's send wakes the loop, which
+/// re-enters `next` on the next tick.
 pub(crate) struct SqlIter {
-    query_id: u64,
     worker: Worker,
+    /// Statements run inside a block carry its id; `None` is autocommit.
+    tnx_id: Option<u32>,
+    /// The statement, kept until `Starting` has been answered.
+    sql: String,
+    params: Vec<rusqlite::types::Value>,
+    phase: Phase,
     column_names: Vec<String>,
     safe_integers: bool,
     /// Rows already received but not yet handed to JS.
     rows: VecDeque<Vec<rusqlite::types::Value>>,
-    /// Receiving end of the fetch in flight. Kept across ticks because `Wait`
-    /// re-enters `next` before the worker has answered; at most one fetch is
+    /// Receiving end of the request in flight. Kept across ticks because `Wait`
+    /// re-enters `next` before the worker has answered; at most one request is
     /// ever outstanding, so the buffered rows stay bounded by `BATCH_ROWS`.
     inflight: Option<Receiver<JobResult>>,
-    done: bool,
 }
 
 impl Drop for SqlIter {
     fn drop(&mut self) {
         // If the JS side abandoned the cursor without draining it, tell the
-        // worker to drop the ActiveQuery so it doesn't leak until close().
-        if !self.done {
+        // worker to drop the ActiveQuery so it doesn't leak until close(). A
+        // cursor still in `Starting` never created one, so there is nothing to
+        // cancel (the start request is dropped along with this struct).
+        if let Phase::Streaming { query_id } = self.phase {
             // Fire-and-forget: no reply channel, worker just drops the cursor.
-            self.worker.try_send(Job::new(
-                JobKind::CancelQuery {
-                    query_id: self.query_id,
-                },
-                None,
-            ));
+            self.worker
+                .try_send(Job::new(JobKind::CancelQuery { query_id }, None));
         }
     }
 }
 
 impl SqlIter {
     pub fn new(
-        query_id: u64,
         worker: Worker,
-        column_names: Vec<String>,
+        tnx_id: Option<u32>,
+        sql: String,
+        params: Vec<rusqlite::types::Value>,
         safe_integers: bool,
     ) -> Self {
         Self {
-            query_id,
             worker,
-            column_names,
+            tnx_id,
+            sql,
+            params,
+            phase: Phase::Starting,
+            column_names: Vec::new(),
             safe_integers,
             rows: VecDeque::new(),
             inflight: None,
-            done: false,
         }
     }
 
-    /// Queue a batch fetch unless one is already in flight, so a `Wait` tick
-    /// never doubles up on the worker.
-    fn fetch(&mut self, ctx: ZqCtx<'_>) -> Result<(), ZqError> {
+    /// Queue a request unless one is already in flight, so a `Wait` tick never
+    /// doubles up on the worker. `Starting` asks for the cursor, `Streaming`
+    /// asks for its next batch.
+    fn request_next(&mut self, ctx: ZqCtx<'_>) -> Result<(), ZqError> {
         if self.inflight.is_some() {
             return Ok(());
         }
-        // Per-fetch reply channel: this fetch only ever sees its own batch.
-        let rx = self.worker.request(
-            ctx,
-            Job::new(
-                JobKind::FetchRows {
-                    query_id: self.query_id,
-                    max_rows: BATCH_ROWS,
-                },
-                None,
-            ),
-        )?;
+        let kind = match self.phase {
+            Phase::Starting => JobKind::QueryStart {
+                sql: std::mem::take(&mut self.sql),
+                params: std::mem::take(&mut self.params),
+            },
+            Phase::Streaming { query_id } => JobKind::FetchRows {
+                query_id,
+                max_rows: BATCH_ROWS,
+            },
+            Phase::Done => return Ok(()),
+        };
+        // Per-request reply channel: this request only ever sees its own answer.
+        let rx = self.worker.request(ctx, Job::new(kind, self.tnx_id))?;
         self.inflight = Some(rx);
         Ok(())
+    }
+
+    /// Fold one reply into the iterator's state.
+    fn accept(&mut self, ctx: ZqCtx<'_>, result: JobResult) -> Result<(), ZqError> {
+        self.inflight = None;
+        match result {
+            JobResult::QueryStart {
+                query_id,
+                column_names,
+            } => {
+                self.column_names = column_names;
+                self.phase = Phase::Streaming { query_id };
+                Ok(())
+            }
+            JobResult::Rows {
+                rows, exhausted, ..
+            } => {
+                // `exhausted` is the only end-of-stream signal: a short batch
+                // is not the end, and an empty one only is when the flag says
+                // so. Without it the final `for await` probe would fetch from a
+                // cursor that is already gone.
+                if exhausted {
+                    self.phase = Phase::Done;
+                }
+                self.rows.extend(rows);
+                Ok(())
+            }
+            JobResult::Error(e) => {
+                self.phase = Phase::Done;
+                Err(ctx.throw_type(&e))
+            }
+            _ => {
+                self.phase = Phase::Done;
+                Err(ctx.throw_type("unexpected result type"))
+            }
+        }
     }
 }
 
@@ -103,44 +166,22 @@ impl ZqAsyncIterable for SqlIter {
                 let row = util::build_row(ctx, &self.column_names, &values, self.safe_integers)?;
                 return Ok(AsyncIterResult::Value(row));
             }
-            if self.done {
+            if matches!(self.phase, Phase::Done) {
                 return Ok(AsyncIterResult::Done);
             }
 
-            self.fetch(ctx)?;
+            self.request_next(ctx)?;
 
             // Owned result, so the borrow of `self.inflight` ends here.
             let Some(result) = self.inflight.as_ref().map(|rx| rx.try_recv()) else {
                 return Ok(AsyncIterResult::Done);
             };
             match result {
-                Ok(JobResult::Rows {
-                    query_id,
-                    rows,
-                    exhausted,
-                }) if query_id == self.query_id => {
-                    self.inflight = None;
-                    // End of stream: either this batch said so, or it came back
-                    // empty. Without the flag the final probe `for await` makes
-                    // after the last row would fetch from a dropped cursor.
-                    self.done = exhausted || rows.is_empty();
-                    self.rows.extend(rows);
-                }
-                Ok(JobResult::Error(e)) => {
-                    self.inflight = None;
-                    self.done = true;
-                    return Err(ctx.throw_type(&e));
-                }
-                Ok(_) => {
-                    self.inflight = None;
-                    self.done = true;
-                    return Err(ctx.throw_type("unexpected result type"));
-                }
+                Ok(result) => self.accept(ctx, result)?,
                 // Still working: let the loop run other work and come back.
                 Err(TryRecvError::Empty) => return Ok(AsyncIterResult::Wait),
                 Err(TryRecvError::Disconnected) => {
-                    self.inflight = None;
-                    self.done = true;
+                    self.phase = Phase::Done;
                     return Err(ctx.throw_type("worker closed"));
                 }
             }

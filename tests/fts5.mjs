@@ -298,7 +298,7 @@ await asyncTest("FTS5 in transaction", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE VIRTUAL TABLE docs USING fts5(content)");
 
-  const tx = db.begin();
+  const tx = await db.begin();
   await tx.execute("INSERT INTO docs VALUES ('hello world')");
   await tx.execute("INSERT INTO docs VALUES ('hello sqlite')");
   await tx.commit();
@@ -412,7 +412,7 @@ await asyncTest("FTS5 after transaction rollback", async () => {
   const db = new Database(":memory:");
   await db.execute("CREATE VIRTUAL TABLE docs USING fts5(content)");
 
-  const tx = db.begin();
+  const tx = await db.begin();
   await tx.execute("INSERT INTO docs VALUES ('hello world')");
   await tx.rollback();
 

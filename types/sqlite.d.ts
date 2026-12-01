@@ -16,6 +16,11 @@ declare module "sqlite" {
     constructor(path: string, options?: DatabaseOptions);
 
     execute(sql: string, ...bindings: unknown[]): Promise<Changes>;
+    /**
+     * Stream rows with `for await`. The cursor is lazy: nothing is prepared
+     * until the first iteration, so the call returns at once and any SQL error
+     * surfaces there rather than here.
+     */
     query<Row = Record<string, unknown>>(
       sql: string,
       ...bindings: unknown[]
@@ -28,7 +33,15 @@ declare module "sqlite" {
     serialize(name?: string): Promise<Uint8Array>;
     static deserialize(buf: ArrayBufferLike, options?: DatabaseOptions): Database;
 
-    begin(kind?: "deferred" | "immediate" | "exclusive"): Transaction;
+    /**
+     * Start a transaction and resolve with its handle.
+     *
+     * Asynchronous: the connection's worker may be busy with an earlier
+     * statement, and the wait happens on the runtime, never on the JS thread.
+     * A second `begin()` on a connection that already has an active block
+     * resolves right away with a **queued** block (see `Transaction`).
+     */
+    begin(kind?: "deferred" | "immediate" | "exclusive"): Promise<Transaction>;
 
     loadExtension(path: string): Promise<void>;
     fileControl(cmd: number, value?: number): Promise<void>;
@@ -38,6 +51,11 @@ declare module "sqlite" {
 
   export class Transaction {
     execute(sql: string, ...bindings: unknown[]): Promise<Changes>;
+    /**
+     * Stream rows with `for await`. The cursor is lazy: nothing is prepared
+     * until the first iteration, so the call returns at once and any SQL error
+     * surfaces there rather than here.
+     */
     query<Row = Record<string, unknown>>(
       sql: string,
       ...bindings: unknown[]
@@ -47,7 +65,13 @@ declare module "sqlite" {
       ...bindings: unknown[]
     ): Promise<Row | null>;
 
-    savepoint(): Savepoint;
+    /**
+     * Create a savepoint in this transaction.
+     *
+     * Asynchronous: if a statement of this transaction is still running, the
+     * call waits for the worker without blocking the JS event loop.
+     */
+    savepoint(): Promise<Savepoint>;
 
     commit(): Promise<void>;
     rollback(): Promise<void>;

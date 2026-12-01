@@ -20,6 +20,8 @@ test: build
 	$(RUN) tests/fts5.mjs
 	$(RUN) tests/vec.mjs
 	$(RUN) tests/deserialize.mjs
+	$(RUN) tests/no_blocking.mjs
+	$(RUN) tests/queued_savepoint.mjs
 
 clean:
 	mbx clean

@@ -99,25 +99,14 @@ impl JSTransaction {
             let sql = cc.arg(0).string_read_utf8(ctx)?;
             let params = js_args_to_sqlite(ctx, &cc, 1)?;
 
-            let job = Job::new(JobKind::QueryStart { sql, params }, Some(p.inner.tx_id));
-            let result = p.inner.worker.call(ctx, job)?;
-
-            let (query_id, column_names) = match result {
-                JobResult::QueryStart {
-                    query_id,
-                    column_names,
-                } => (query_id, column_names),
-                JobResult::Error(e) => return Err(ctx.throw_type(&e)),
-                _ => {
-                    return Err(ctx.throw_type("unexpected result type"));
-                }
-            };
-
+            // Lazily started, exactly like `Database.query`: the cursor is
+            // prepared on the first `next()`, never by blocking this call.
             let safe_integers = p.inner.safe_integers;
             ctx.new_async_iterator(SqlIter::new(
-                query_id,
                 p.inner.worker.clone(),
-                column_names,
+                Some(p.inner.tx_id),
+                sql,
+                params,
                 safe_integers,
             ))
         })
@@ -179,23 +168,31 @@ impl JSTransaction {
             })
     }
 
+    /// Create a savepoint. Asynchronous like `Database.begin()`: the worker may
+    /// be busy with an earlier statement of this very transaction, so the reply
+    /// has to be awaited rather than received on the JS thread.
     #[zq_method]
     fn savepoint<'a>(ctx: ZqCtx<'a>, cc: ZqCallInfo<'a>) -> Result<ZqValue<'a>, ZqError> {
         with_trnx_payload(ctx, cc.this(), |p| {
             let savepoint_name = format!("sp_{}", p.inner.tx_id);
+            let worker = p.inner.worker.clone();
+            let tx_id = p.inner.tx_id;
 
-            let job = Job::new(
-                JobKind::Savepoint {
-                    name: savepoint_name.clone(),
-                },
-                Some(p.inner.tx_id),
-            );
-
-            let _ = p.inner.worker.call(ctx, job)?;
-
-            JSSavepoint::new_instance(
+            p.inner.worker.promise(
                 ctx,
-                Savepoint::new(savepoint_name, p.inner.worker.clone(), p.inner.tx_id),
+                Job::new(
+                    JobKind::Savepoint {
+                        name: savepoint_name.clone(),
+                    },
+                    Some(tx_id),
+                ),
+                move |cx, result| match result {
+                    JobResult::Savepoint => {
+                        JSSavepoint::new_instance(cx, Savepoint::new(savepoint_name, worker, tx_id))
+                    }
+                    JobResult::Error(e) => Err(throw_sqlite_error(cx, e)),
+                    _ => Err(cx.throw_type("unexpected result type")),
+                },
             )
         })
     }

@@ -4,7 +4,7 @@
 //! Shared handle to a per-connection worker thread.
 //!
 //! Bundles the job channel and centralizes the common plumbing:
-//! queueing a job, awaiting its result, and delivering it as a Promise.
+//! queueing a job and delivering its result as a Promise.
 //!
 //! Each job carries its own one-shot reply channel, so a caller that gives up
 //! on its result (an iterator awaiting a batch, a Promise nobody awaits) can
@@ -15,10 +15,16 @@
 //! job ([`ReplyJob`]) instead of parking a thread on `recv`: one queue hop and
 //! one wake per call, no OS thread per call, and nothing blocked on the JS
 //! thread while SQLite works.
+//!
+//! There is deliberately **no blocking variant**. A synchronous wait on the JS
+//! thread can deadlock outright when the answer depends on other JS work — the
+//! postgres module's `begin()` did exactly that (#288) — and even when it
+//! cannot, it stalls the event loop for as long as the worker takes. Every
+//! method therefore returns a Promise or a lazy iterator.
 
 use std::sync::{
-    mpsc::{Receiver, SyncSender, TryRecvError},
     Arc,
+    mpsc::{Receiver, Sender, TryRecvError},
 };
 
 use zuqe_zapi::*;
@@ -31,14 +37,18 @@ use crate::database::{Job, JobResult};
 /// one `Worker`; cloning it just bumps the job-queue handle.
 #[derive(Clone)]
 pub(crate) struct Worker {
-    /// Bounded job queue: a producer that outruns the worker blocks instead of
-    /// growing the queue without limit. `SyncSender` is deliberately not
-    /// `Clone`, hence the `Arc` — that is what makes `Worker` clonable.
-    tx: Arc<SyncSender<Job>>,
+    /// Unbounded job queue. An unbounded channel is deliberate: the bounded one
+    /// it replaced blocked a *producer* on `send` when the worker fell behind,
+    /// and for a producer on the JS thread that means the event loop freezes
+    /// until the database catches up — the same class of stall as a blocking
+    /// `recv`. Backpressure is expressed as a pending Promise instead: a queued
+    /// job is simply answered later. `Sender` is `Clone`, but the `Arc` keeps
+    /// every clone sharing one handle.
+    tx: Arc<Sender<Job>>,
 }
 
 impl Worker {
-    pub(crate) fn new(tx: SyncSender<Job>) -> Self {
+    pub(crate) fn new(tx: Sender<Job>) -> Self {
         Self { tx: Arc::new(tx) }
     }
 
@@ -56,19 +66,6 @@ impl Worker {
             .send(job)
             .map_err(|_| ctx.throw_type("worker closed"))?;
         Ok(rx)
-    }
-
-    /// Queue `job` and block the JS thread until the worker replies.
-    ///
-    /// Reserved for jobs whose answer never touches the database file —
-    /// `BEGIN`, `SAVEPOINT`, statement prepare. Those are cheap enough that a
-    /// Promise would cost more than it saves, and keeping them synchronous is
-    /// what lets `db.query()` throw a bad-SQL error at the call site. Anything
-    /// that can do I/O goes through [`Worker::promise`].
-    pub(crate) fn call(&self, ctx: ZqCtx<'_>, job: Job) -> Result<JobResult, ZqError> {
-        self.request(ctx, job)?
-            .recv()
-            .map_err(|_| ctx.throw_type("worker closed"))
     }
 
     /// Queue `job` and return its result as a Promise: the worker replies on

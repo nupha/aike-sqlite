@@ -2,7 +2,7 @@
 
 SQLite native extension (a Zapi module) for the [aike](https://github.com/nupha/zuqe) runtime. It wraps `rusqlite` (bundled SQLite) in two thin classes — `Database` and `Transaction` — for JS/TS scripts: no ORM, no query builder, no `Statement` handle; you write plain SQL.
 
-- **Fully async**: every method returns a Promise (`db.query()` returns an async iterator). No sync variants.
+- **Fully async, nothing blocks the loop**: every method returns a Promise (`db.query()` returns a lazy async iterator). There is no synchronous variant — not even a handle-returning `begin()`: a wait on the JS thread would freeze the event loop for as long as the worker is busy, and can deadlock outright when the answer needs JS to run (aike-postgres #288).
 - **One worker thread per connection**: all blocking SQLite I/O runs on that thread, so the JS event loop is never stalled. The JS side only holds handles and never touches SQLite state directly.
 - **FTS5 + sqlite-vec built in**: full-text search (BM25) and vector search (`vec0` virtual tables) work out of the box. sqlite-vec is registered on every connection at load time via `sqlite3_auto_extension`, so searching is plain SQL — no extra JS API.
 - **WAL by default**: a file database opens with `journal_mode=WAL` and `busy_timeout=5000` (`:memory:` skips WAL). Both can be overridden with a `PRAGMA`.
@@ -13,7 +13,7 @@ There are exactly two execution paths.
 
 |                                   | **Autocommit**                                                                | **Declared transaction (a block)**                                                                      |
 | --------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| How it comes about                | Calling `db.execute` / `db.query` / `db.queryOne` directly, without `begin()` | An explicit block from `const tx = db.begin(kind?)`                                                     |
+| How it comes about                | Calling `db.execute` / `db.query` / `db.queryOne` directly, without `begin()` | An explicit block from `const tx = await db.begin(kind?)`                                                     |
 | Scope                             | One statement, wrapped in SQLite's implicit `BEGIN…COMMIT`; atomic on its own | A group of statements that live or die together via `tx.commit()` / `tx.rollback()`                     |
 | Who sees it                       | Effective once the statement finishes; visible to every later read            | Only through `tx.*` (a bare read on the same connection is refused by rule 1, so there is no ambiguity) |
 | Relation to a running transaction | **Mutually exclusive**: refused whenever some `begin()` holds the connection  | **Two lanes**: the active block runs immediately; a new block queues and is promoted in order           |
@@ -22,25 +22,25 @@ There are exactly two execution paths.
 **Rules (hard — violations throw)**
 
 1. **Autocommit only when the connection is idle.** While a transaction is active, any bare `db.execute/query/queryOne` throws `TypeError: a transaction is active: autocommit statements are not allowed; …`. Left alone it would join that transaction and vanish with its rollback — SQLite exempts no single statement from an open `BEGIN`, so it is refused instead. Use `tx.*`.
-2. **Only a `begin()` transaction can queue.** `db.begin()` returns a handle immediately when another transaction is running; the block waits in a FIFO and is promoted, in order, after the previous one commits or rolls back.
+2. **Only a `begin()` transaction can queue.** `await db.begin()` resolves immediately when another transaction is running; the block then waits in a FIFO and is promoted, in order, after the previous one commits or rolls back.
 3. **Nothing settles before it has really run.** No operation ever hands back a result the database has not produced: every Promise and every cursor row is delivered after the statement actually executed. What differs is only _when it gets its turn_:
 
-**`Database` (autocommit).** Allowed only while the connection is idle. Whenever a transaction holds it, `db.execute`, `db.queryOne` and `db.query` all throw `TypeError: a transaction is active: autocommit statements are not allowed; …`. When idle they are plain: `execute` and `queryOne` resolve after the statement ran, and `query` builds its cursor at the call site, then delivers each 64-row batch only after fetching it.
+**`Database` (autocommit).** Allowed only while the connection is idle. Whenever a transaction holds it, `db.execute`, `db.queryOne` and `db.query` all fail with `TypeError: a transaction is active: autocommit statements are not allowed; …`. When idle they are plain: `execute` and `queryOne` resolve after the statement ran, and `query` returns a lazy cursor that starts on the first iteration and delivers each 64-row batch only after fetching it.
 
 **`Transaction`, active block.** Your statements run right away, and they stay inside the block: nothing outside it can touch them (rule 1), and they die with the block's `rollback`.
 
 - `execute` / `queryOne` resolve with the real `changes` / row once the statement ran.
-- `query` builds its cursor at the call site and then reads the block's own data.
+- `query` returns a lazy cursor that reads the block's own data once iterated.
 - `commit()` / `rollback()` end the block.
 
 **`Transaction`, queued block.** The block waits in line, so its statements wait too:
 
 - `execute` / `queryOne` resolve only after the block is promoted and the statement actually replayed — the real result, or the real error.
-- `query` is the one operation that does not wait: it throws at the call site with `transaction is queued behind another…`. A cursor must be built now, and blocking until promotion would deadlock — only you could close the previous transaction.
+- `query` queues like any other statement, because a cursor is only a handle until it is iterated: the `QueryStart` job joins the block's buffer and runs on promotion.
 - `commit()` / `rollback()` throw `transaction not active` and close the handle (a later call throws `transaction is closed`); wait until the block is active.
-- `savepoint()` must not be used here: it goes straight to the connection and lands in the **previous** transaction, so a later `sv.rollback()` reports `no such savepoint`.
+- `savepoint()` queues with the block like every other statement of it, so it belongs to **this** block and replays on promotion.
 
-`db.begin()` returns a handle synchronously — on a busy connection the block simply joins the queue. `db.close()` is unaffected by any of the above: statements still queued are rejected with `database is closed`, so no Promise is left pending forever.
+`await db.begin()` resolves as soon as the worker answers — on a busy connection the block simply joins the queue (the await covers the FIFO wait, and the event loop keeps running while it does). `db.close()` is unaffected by any of the above: statements still queued are rejected with `database is closed`, so no Promise is left pending forever.
 
 Minimal demo (runs on its own):
 
@@ -55,7 +55,7 @@ await db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)");
 await db.execute("INSERT INTO t VALUES (1)");
 
 // a transaction is active: autocommit is refused
-const tx = db.begin();
+const tx = await db.begin();
 try {
   await db.execute("INSERT INTO t VALUES (2)"); // not tagged with any block
   throw new Error("should have been refused");
@@ -85,7 +85,7 @@ Rules 1 and 2 in full: Demos 8 and 9 below. `tests/deferred_tx.mjs` is the test 
 | `execute(sql, ...bindings)`    | `Promise<Changes>`           | one statement, returns `{ changes, lastInsertRowid }`                                                                                        |
 | `queryOne(sql, ...bindings)`   | `Promise<Row \| null>`       | first row, or `null`                                                                                                                         |
 | `query(sql, ...bindings)`      | `AsyncIterableIterator<Row>` | lazy cursor, pulled 64 rows per batch                                                                                                       |
-| `begin(kind?)`                 | `Transaction`                | returns a handle synchronously; a busy connection yields a **queued** block. `kind`: `"deferred"` (default) / `"immediate"` / `"exclusive"` |
+| `begin(kind?)`                 | `Promise<Transaction>`       | resolves with the handle; a busy connection yields a **queued** block. `kind`: `"deferred"` (default) / `"immediate"` / `"exclusive"` |
 | `serialize(name?)`             | `Promise<Uint8Array>`        | whole-database snapshot (default `main`)                                                                                                    |
 | `Database.deserialize(buf)`    | `Database`                   | snapshot → a new **in-memory** database; takes no options                                                                                   |
 | `loadExtension(path)`          | `Promise<void>`              | load an extension                                                                                                                           |
@@ -104,7 +104,7 @@ Rules 1 and 2 in full: Demos 8 and 9 below. `tests/deferred_tx.mjs` is the test 
 | ------------------------------- | ---------------------------- | ---------------------------------------------------------------------------- |
 | `tx.execute` / `tx.queryOne`    | `Promise<...>`               | run one statement inside the block                                           |
 | `tx.query`                      | `AsyncIterableIterator<Row>` | async cursor over the block, same 64-row batches as `db.query`               |
-| `tx.savepoint()`                | `Savepoint`                  | issues `SAVEPOINT sp<N>` synchronously: a partial-rollback point in the block |
+| `tx.savepoint()`                | `Promise<Savepoint>`         | issues `SAVEPOINT sp<N>`: a partial-rollback point in the block |
 | `sv.rollback()`                 | `Promise<void>`              | `ROLLBACK TO`: undoes only what came after the savepoint                      |
 | `sv.release()`                  | `Promise<void>`              | `RELEASE`; implicit at commit                                                |
 | `tx.commit()` / `tx.rollback()` | `Promise<void>`              | closes the block; every later call on the handle throws `transaction is closed` |
@@ -124,8 +124,8 @@ Rules 1 and 2 in full: Demos 8 and 9 below. `tests/deferred_tx.mjs` is the test 
 
 1. **One statement per call**: `execute` / `query` / `queryOne` reject a multi-statement string with `Multiple statements provided`. Apply schema scripts one statement at a time.
 2. **PRAGMAs return a row**: use `queryOne("PRAGMA ...")`, not `execute`.
-3. **Two kinds of errors**: SQLite errors carry a result-code prefix such as `code=19; UNIQUE constraint failed: t.id`, where `SQLITE_RANGE/CONSTRAINT/READONLY/MISUSE` map to `RangeError` and everything else to `TypeError`. The module's own rule errors carry **no** `code=` prefix — a refused autocommit, a queued `tx.query`, `transaction is closed`, `worker closed` are all `TypeError`; only the `strict` binding count (`expected N bound parameter(s), got M`) is a `RangeError`.
-4. **Different throw times**: `db.query()` / `tx.query()` prepare synchronously at the call site, so bad SQL throws right there; `execute` / `queryOne` reject a Promise; the `strict` check always throws at the call site.
+3. **Two kinds of errors**: SQLite errors carry a result-code prefix such as `code=19; UNIQUE constraint failed: t.id`, where `SQLITE_RANGE/CONSTRAINT/READONLY/MISUSE` map to `RangeError` and everything else to `TypeError`. The module's own rule errors carry **no** `code=` prefix — a refused autocommit, `transaction is closed`, `worker closed` are all `TypeError`; only the `strict` binding count (`expected N bound parameter(s), got M`) is a `RangeError`.
+4. **Throw vs reject**: nothing this module does throws on the JS thread. Every method either returns a Promise that rejects or a lazy cursor whose first iteration rejects — `db.query("NOT SQL")` fails inside the `for await`, not at the call. The one exception is argument validation done before any worker work (`sql`/`path` type checks, and the `strict` binding count), which still throws at the call site.
 5. **Cursors may overlap and be abandoned**: one connection can hold several undrained `query()` cursors at once and interleave them; `break`ing or dropping the iterator tells the worker to release it, without affecting later queries.
 
 ## Demos
@@ -213,7 +213,7 @@ bigDb.close();
 Reach for `begin()` only when several statements must succeed or fail together. Inside the block you read your own writes; `rollback` erases them:
 
 ```js
-const tx = db.begin("immediate"); // or "deferred" / "exclusive"
+const tx = await db.begin("immediate"); // or "deferred" / "exclusive"
 await tx.execute("INSERT INTO notes (title) VALUES (?)", "in-tx");
 console.log(
   await tx.queryOne("SELECT count(*) AS n FROM notes WHERE title = 'in-tx'"),
@@ -229,9 +229,9 @@ console.log(
 A savepoint is a marker inside the block, not a nested transaction; `rollback()` goes back to the marker and keeps everything before it:
 
 ```js
-const spTx = db.begin();
+const spTx = await db.begin();
 await spTx.execute("INSERT INTO notes (title) VALUES (?)", "kept");
-const sp = spTx.savepoint(); // issues SAVEPOINT sp<N> synchronously
+const sp = await spTx.savepoint(); // issues SAVEPOINT sp<N>
 await spTx.execute("INSERT INTO notes (title) VALUES (?)", "discarded");
 await sp.rollback(); // ROLLBACK TO: everything after the marker is undone
 await spTx.commit();
@@ -247,12 +247,12 @@ console.log(
 If any statement in the block fails, everything already executed in it is undone — this is the one reason to use a declared transaction:
 
 ```js
-const good = db.begin("immediate");
+const good = await db.begin("immediate");
 await good.execute("INSERT INTO notes (title) VALUES (?)", "a");
 await good.execute("INSERT INTO notes (title) VALUES (?)", "b");
 await good.commit(); // both take effect
 
-const bad = db.begin("immediate");
+const bad = await db.begin("immediate");
 await bad.execute("INSERT INTO notes (title) VALUES (?)", "c");
 try {
   await bad.execute("INSERT INTO notes (id, title) VALUES (1, 'dup')"); // id 1 already exists
@@ -271,7 +271,7 @@ console.log(
 A bare `db.execute` / `db.queryOne` / `db.query` throws while a transaction is active — no riding along, and no reading data that is not yours. Once the transaction ends, everything works again:
 
 ```js
-const busy = db.begin("immediate");
+const busy = await db.begin("immediate");
 await busy.execute("INSERT INTO notes (title) VALUES (?)", "owned-by-busy");
 
 try {
@@ -280,7 +280,8 @@ try {
   console.log(String(e)); // TypeError: a transaction is active: autocommit statements are not allowed; …
 }
 try {
-  db.query("SELECT id FROM notes"); // query is refused too, thrown at the call site
+  for await (const _ of db.query("SELECT id FROM notes")) {
+  } // query is refused too, on first iteration
 } catch (e) {
   console.log(String(e)); // same
 }
@@ -297,13 +298,13 @@ console.log(
 On a busy connection `begin()` hands you a handle right away and the block joins the queue. Its statements neither run nor return until the previous transaction ends; you get the real result after the block is promoted and the statement executed:
 
 ```js
-const first = db.begin("immediate");
+const first = await db.begin("immediate");
 await first.execute(
   "INSERT INTO notes (title) VALUES (?)",
   "holds-the-connection",
 );
 
-const second = db.begin(); // first is still running → second queues
+const second = await db.begin(); // first is still running → second queues
 second
   .execute("INSERT INTO notes (title) VALUES (?)", "deferred")
   .then((res) => console.log("queued statement returned now:", res));
@@ -397,7 +398,7 @@ copy.close();
 
 ### 14. Errors: result codes and throw times
 
-SQLite errors carry a `code=N` prefix (19 = constraint violation) and map to `RangeError`; `query` prepares at the call site, so broken SQL throws on the spot:
+SQLite errors carry a `code=N` prefix (19 = constraint violation) and map to `RangeError`; a lazy cursor prepares on its first iteration, so broken SQL fails inside the loop:
 
 ```js
 try {
@@ -406,7 +407,8 @@ try {
   console.log(String(e)); // RangeError: code=19; UNIQUE constraint failed: notes.id
 }
 try {
-  await db.query("NOT SQL");
+  for await (const _ of db.query("NOT SQL")) {
+  }
 } catch (e) {
   console.log(String(e)); // TypeError: near "NOT": syntax error in NOT SQL at offset 0
 }
@@ -418,9 +420,8 @@ db.close();
 - `execute` / `query` / `queryOne` take a single statement; multi-statement strings are rejected (see Other semantics, 1).
 - Binding a `BigInt` throws `TypeError: binding #1 (BigInt) must be a SQLite value` (the read direction, `safeIntegers`, works). To store an integer beyond 2^53, pass a string and `CAST(? AS INTEGER)`.
 - `strict` validates only the number of `?` placeholders against the binding count; named parameters (`$`, `:`, `@`) are not matched by name.
-- Do not write `db.execute("BEGIN")` / `"COMMIT"` by hand to bypass `begin()`: the worker's `active_tx` cannot see it, so a later `db.begin()` would issue `BEGIN` inside a transaction and fail. The bare `BEGIN` in `tests/deserialize.mjs` is only a bulk-insert speed-up on a private in-memory database.
+- Do not write `db.execute("BEGIN")` / `"COMMIT"` by hand to bypass `begin()`: the worker's `active_tx` cannot see it, so a later `await db.begin()` would issue `BEGIN` inside a transaction and fail. The bare `BEGIN` in `tests/deserialize.mjs` is only a bulk-insert speed-up on a private in-memory database.
 - A `serialize` → `deserialize` round trip works for `:memory:` and DELETE-journal databases; the image of a **WAL-mode file database** fails with `code=14; unable to open database file`.
 - `deserialize` creates an in-memory database only and takes no options (constructor defaults apply).
 - After `close()`, every method throws `worker closed`.
-- `tx.savepoint()` on a queued block sends the `SAVEPOINT` straight to the connection, where it lands in the **previous** transaction; after promotion `sv.rollback()` reports `no such savepoint`. For a partial rollback, call `savepoint()` once the block is active.
 - Do not `await` a queued block's statements before the block is promoted: that Promise can only settle when the previous transaction ends, and you are the one blocking on it — a self-deadlock. Either let another task close the previous transaction, or close it before starting the queued block.

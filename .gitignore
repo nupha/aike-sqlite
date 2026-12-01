@@ -6,3 +6,4 @@
 !types/**/
 !tests/
 !tests/**
+tests/sqlite.aike

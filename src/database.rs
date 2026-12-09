@@ -21,7 +21,7 @@ use crate::{
     util::{
         build_changes, build_row, js_args_to_sqlite, row_values, sqlite_err_msg, throw_sqlite_error,
     },
-    worker::Worker,
+    worker::{Reply, Worker},
 };
 
 // ── Job types for the worker ──
@@ -128,8 +128,9 @@ pub enum JobResult {
     Closed,
 }
 
-/// Per-job one-shot reply channel: a zapi wake channel, so the worker's
-/// `send` wakes the parked event loop and the JS side never blocks on it.
+/// Per-job one-shot reply slot: the engine's result slot, so committing from
+/// the worker thread wakes the parked event loop and settles the caller's
+/// Promise without the JS thread ever blocking.
 /// `None` for fire-and-forget (close, CancelQuery) and — until replay — for a
 /// statement buffered in a queued transaction block, whose reply travels with
 /// the job and settles when that statement actually runs.
@@ -137,7 +138,7 @@ pub enum JobResult {
 pub struct Job {
     pub(crate) kind: JobKind,
     pub(crate) tnx_id: Option<u32>,
-    pub(crate) reply: Option<ZqWakeSender<JobResult>>,
+    pub(crate) reply: Option<Reply>,
 }
 
 impl Job {
@@ -264,11 +265,7 @@ fn run_worker_loop(rx: Receiver<Job>, mut state: WorkerState) {
     }
 }
 
-fn process_job(
-    state: &mut WorkerState,
-    mut job: Job,
-    reply: &mut Option<ZqWakeSender<JobResult>>,
-) -> JobResult {
+fn process_job(state: &mut WorkerState, mut job: Job, reply: &mut Option<Reply>) -> JobResult {
     // Autocommit statements are refused while a transaction owns the
     // connection. Run bare, they would silently join that transaction — their
     // fate tied to someone else's rollback — and SQLite gives no way to exempt

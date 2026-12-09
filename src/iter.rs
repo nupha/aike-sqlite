@@ -3,10 +3,7 @@
 
 //! Shared async iterator for SQL query results.
 
-use std::{
-    collections::VecDeque,
-    sync::mpsc::{Receiver, TryRecvError},
-};
+use std::collections::VecDeque;
 
 use zuqe_zapi::*;
 
@@ -57,10 +54,10 @@ pub(crate) struct SqlIter {
     safe_integers: bool,
     /// Rows already received but not yet handed to JS.
     rows: VecDeque<Vec<rusqlite::types::Value>>,
-    /// Receiving end of the request in flight. Kept across ticks because `Wait`
+    /// Reply slot of the request in flight. Kept across ticks because `Wait`
     /// re-enters `next` before the worker has answered; at most one request is
     /// ever outstanding, so the buffered rows stay bounded by `BATCH_ROWS`.
-    inflight: Option<Receiver<JobResult>>,
+    inflight: Option<ZqResultSlot<JobResult>>,
 }
 
 impl Drop for SqlIter {
@@ -116,9 +113,9 @@ impl SqlIter {
             },
             Phase::Done => return Ok(()),
         };
-        // Per-request reply channel: this request only ever sees its own answer.
-        let rx = self.worker.request(ctx, Job::new(kind, self.tnx_id))?;
-        self.inflight = Some(rx);
+        // Per-request reply slot: this request only ever sees its own answer.
+        let slot = self.worker.request(ctx, Job::new(kind, self.tnx_id))?;
+        self.inflight = Some(slot);
         Ok(())
     }
 
@@ -172,15 +169,18 @@ impl ZqAsyncIterable for SqlIter {
 
             self.request_next(ctx)?;
 
-            // Owned result, so the borrow of `self.inflight` ends here.
-            let Some(result) = self.inflight.as_ref().map(|rx| rx.try_recv()) else {
+            // Owned outcome, so the borrow of `self.inflight` ends here.
+            let Some(outcome) = self.inflight.as_ref().map(ZqResultSlot::try_take) else {
                 return Ok(AsyncIterResult::Done);
             };
-            match result {
-                Ok(result) => self.accept(ctx, result)?,
+            match outcome {
+                ZqSlotTake::Value(result) => self.accept(ctx, result)?,
                 // Still working: let the loop run other work and come back.
-                Err(TryRecvError::Empty) => return Ok(AsyncIterResult::Wait),
-                Err(TryRecvError::Disconnected) => {
+                ZqSlotTake::Empty => return Ok(AsyncIterResult::Wait),
+                // The worker vanished without answering (it never commits, and
+                // dropping its reply settles this instead), so the batch can
+                // never arrive.
+                ZqSlotTake::Abandoned => {
                     self.phase = Phase::Done;
                     return Err(ctx.throw_type("worker closed"));
                 }

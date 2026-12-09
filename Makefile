@@ -22,6 +22,7 @@ test: build
 	$(RUN) tests/deserialize.mjs
 	$(RUN) tests/no_blocking.mjs
 	$(RUN) tests/queued_savepoint.mjs
+	$(RUN) tests/slot_settle.mjs
 
 clean:
 	mbx clean

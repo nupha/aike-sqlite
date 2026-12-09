@@ -3,18 +3,20 @@
 
 //! Shared handle to a per-connection worker thread.
 //!
-//! Bundles the job channel and centralizes the common plumbing:
-//! queueing a job and delivering its result as a Promise.
+//! Bundles the job channel and centralizes the common plumbing: queueing a
+//! job and delivering its result as a Promise.
 //!
-//! Each job carries its own one-shot reply channel, so a caller that gives up
-//! on its result (an iterator awaiting a batch, a Promise nobody awaits) can
-//! never steal another's — there is no shared result queue.
+//! Each job carries its own one-shot result slot, so a caller that gives up on
+//! its result (an iterator awaiting a batch, a Promise nobody awaits) can never
+//! steal another's — there is no shared result queue.
 //!
-//! The reply channel is a zapi wake channel, so the worker's `send` wakes the
-//! parked event loop. The JS side therefore settles a call from an event-loop
-//! job ([`ReplyJob`]) instead of parking a thread on `recv`: one queue hop and
-//! one wake per call, no OS thread per call, and nothing blocked on the JS
-//! thread while SQLite works.
+//! The reply slot is the engine's own `PromiseResultSlot`. Settlement,
+//! keep-alive and the polling job all belong to the engine
+//! ([`ZqCtx::promise_from_result_slot`]); this module only queues work and
+//! commits the answer from the worker thread. [`Reply`] commits a `"worker
+//! closed"` error when a job is dropped unanswered, so no failure path — a
+//! panicking worker, a discarded transaction block, a shut-down channel — can
+//! leave a caller waiting forever.
 //!
 //! There is deliberately **no blocking variant**. A synchronous wait on the JS
 //! thread can deadlock outright when the answer depends on other JS work — the
@@ -22,10 +24,7 @@
 //! cannot, it stalls the event loop for as long as the worker takes. Every
 //! method therefore returns a Promise or a lazy iterator.
 
-use std::sync::{
-    Arc,
-    mpsc::{Receiver, Sender, TryRecvError},
-};
+use std::sync::{Arc, mpsc::Sender};
 
 use zuqe_zapi::*;
 
@@ -52,44 +51,42 @@ impl Worker {
         Self { tx: Arc::new(tx) }
     }
 
-    /// Attach a fresh reply channel to `job` and queue it, handing back the
-    /// receiving end. On a shut-down worker, reports a `TypeError` to the
-    /// engine and returns `Err`.
-    pub(crate) fn request(
-        &self,
-        ctx: ZqCtx<'_>,
-        mut job: Job,
-    ) -> Result<Receiver<JobResult>, ZqError> {
-        let (reply, rx) = ctx.make_wake_channel::<JobResult>();
-        job.reply = Some(reply);
-        self.tx
-            .send(job)
-            .map_err(|_| ctx.throw_type("worker closed"))?;
-        Ok(rx)
-    }
-
-    /// Queue `job` and return its result as a Promise: the worker replies on
-    /// the job's wake channel, and `convert` runs on the JS thread once the
-    /// reply arrives (or rejects via `Err`).
+    /// Queue `job` and return its result as a Promise: the worker commits the
+    /// reply into the job's slot, and the engine settles the Promise by running
+    /// `convert` on the JS thread (or rejecting via `Err`).
     pub(crate) fn promise<'a, C>(
         &self,
         ctx: ZqCtx<'a>,
-        job: Job,
+        mut job: Job,
         convert: C,
     ) -> Result<ZqValue<'a>, ZqError>
     where
         C: for<'b> FnOnce(ZqCtx<'b>, JobResult) -> Result<ZqValue<'b>, ZqError> + 'static,
     {
-        let rx = self.request(ctx, job)?;
-        let cap = ctx.new_promise_capability()?;
-        ctx.add_job(ReplyJob {
-            rx,
-            convert: Some(convert),
-            promise: cap.promise.raw(),
-            resolve: cap.resolve.raw(),
-            reject: cap.reject.raw(),
-        });
-        Ok(cap.promise)
+        let slot = ctx.new_result_slot::<JobResult>()?;
+        job.reply = Some(Reply::new(slot.clone()));
+        self.tx
+            .send(job)
+            .map_err(|_| ctx.throw_type("worker closed"))?;
+        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], convert)
+    }
+
+    /// Queue `job` and hand back the slot its reply will be committed into.
+    ///
+    /// For callers that drive the slot themselves instead of returning a
+    /// Promise — the lazy row iterator, which is re-polled by the event loop
+    /// and must return `Wait` while a batch is in flight.
+    pub(crate) fn request(
+        &self,
+        ctx: ZqCtx<'_>,
+        mut job: Job,
+    ) -> Result<ZqResultSlot<JobResult>, ZqError> {
+        let slot = ctx.new_result_slot::<JobResult>()?;
+        job.reply = Some(Reply::new(slot.clone()));
+        self.tx
+            .send(job)
+            .map_err(|_| ctx.throw_type("worker closed"))?;
+        Ok(slot)
     }
 
     /// Fire-and-forget send: `true` on success, `false` if the worker is gone.
@@ -100,68 +97,42 @@ impl Worker {
     }
 }
 
-/// Event-loop job that settles one Promise from a worker reply.
+/// The worker's end of one job's reply slot.
 ///
-/// Poll-once-per-tick, exactly like a queue job: an empty channel returns
-/// [`ZqPoll::Again`] and the worker's send wakes the loop, so no thread ever
-/// blocks on the reply. Holding the loop while pending is correct — a pending
-/// Promise is real pending work.
-struct ReplyJob<C> {
-    rx: Receiver<JobResult>,
-    convert: Option<C>,
-    /// Raw handles of the capability. The Promise is rooted by the host while
-    /// pending; the resolving functions are not reachable from it, so `trace`
-    /// has to keep them alive until they are called.
-    promise: ZqRawValue,
-    resolve: ZqRawValue,
-    reject: ZqRawValue,
+/// Commit with [`send`](Self::send). Dropping it unanswered — a panicking
+/// worker, a block discarded at close, a channel that shut down — commits a
+/// `"worker closed"` error instead, so the caller's Promise settles rather
+/// than hanging. That makes the old `Disconnected` reply path unnecessary.
+pub(crate) struct Reply {
+    slot: Option<ZqResultSlot<JobResult>>,
 }
 
-impl<C> ZqGcTrace for ReplyJob<C> {
-    fn trace(&self, gcx: &mut ZqGcTraceCtx) {
-        let _ = gcx.mark(self.promise);
-        let _ = gcx.mark(self.resolve);
-        let _ = gcx.mark(self.reject);
+impl Reply {
+    pub(crate) fn new(slot: ZqResultSlot<JobResult>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    /// Commit one result. The slot is single-use, so this consumes the reply;
+    /// any later drop finds nothing to settle.
+    pub(crate) fn send(mut self, result: JobResult) {
+        if let Some(slot) = self.slot.take() {
+            let _ = slot.commit_box(result);
+        }
     }
 }
 
-impl<C> ZqJob for ReplyJob<C>
-where
-    C: for<'b> FnOnce(ZqCtx<'b>, JobResult) -> Result<ZqValue<'b>, ZqError> + 'static,
-{
-    fn run(&mut self, cx: ZqCtx<'_>) -> ZqPoll {
-        let result = match self.rx.try_recv() {
-            // Nothing yet: stay registered until the worker wakes the loop.
-            Err(TryRecvError::Empty) => return ZqPoll::Again,
-            // The worker died without replying. Report it as a failed job so
-            // the rejection reason is the same as for any other error, and so
-            // a dead worker can never park the loop forever.
-            Err(TryRecvError::Disconnected) => JobResult::Error("worker closed".to_string()),
-            Ok(result) => result,
-        };
-
-        let convert = self
-            .convert
-            .take()
-            .expect("reply job: convert consumed twice");
-        // The context is per tick and must not be captured across ticks.
-        match convert(cx, result) {
-            Ok(v) => {
-                let _ = cx.call_function(ZqValue::from(self.resolve), ZqValue::undefined(), &[v]);
-            }
-            Err(_) => {
-                // A JS exception reported by convert becomes the rejection
-                // reason and is consumed; otherwise reject generically.
-                let reason = cx.take_exception();
-                let reason = if reason.is_undefined() {
-                    ZqValue::new_string(cx, "async work failed").unwrap()
-                } else {
-                    reason
-                };
-                let _ =
-                    cx.call_function(ZqValue::from(self.reject), ZqValue::undefined(), &[reason]);
-            }
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let _ = slot.commit_box(JobResult::Error("worker closed".to_string()));
         }
-        ZqPoll::Done
+    }
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reply")
+            .field("pending", &self.slot.is_some())
+            .finish()
     }
 }

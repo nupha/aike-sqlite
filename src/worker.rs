@@ -116,7 +116,7 @@ impl Reply {
     /// any later drop finds nothing to settle.
     pub(crate) fn send(mut self, result: JobResult) {
         if let Some(slot) = self.slot.take() {
-            let _ = slot.commit_box(result);
+            let _ = slot.commit(result);
         }
     }
 }
@@ -124,7 +124,7 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            let _ = slot.commit_box(JobResult::Error("worker closed".to_string()));
+            let _ = slot.commit(JobResult::Error("worker closed".to_string()));
         }
     }
 }

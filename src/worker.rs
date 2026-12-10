@@ -12,7 +12,7 @@
 //!
 //! The reply slot is the engine's own `PromiseResultSlot`. Settlement,
 //! keep-alive and the polling job all belong to the engine
-//! ([`ZqCtx::promise_from_result_slot`]); this module only queues work and
+//! ([`ZqCtx::promise_with_result_slot`]); this module only queues work and
 //! commits the answer from the worker thread. [`Reply`] commits a `"worker
 //! closed"` error when a job is dropped unanswered, so no failure path — a
 //! panicking worker, a discarded transaction block, a shut-down channel — can
@@ -63,12 +63,13 @@ impl Worker {
     where
         C: for<'b> FnOnce(ZqCtx<'b>, JobResult) -> Result<ZqValue<'b>, ZqError> + 'static,
     {
-        let slot = ctx.new_result_slot::<JobResult>()?;
+        let (promise, slot) =
+            ctx.promise_with_result_slot::<JobResult, _>(ZqPromiseKeepAlive::Always, &[], convert)?;
         job.reply = Some(Reply::new(slot.clone()));
         self.tx
             .send(job)
             .map_err(|_| ctx.throw_type("worker closed"))?;
-        ctx.promise_from_result_slot(slot, ZqPromiseKeepAlive::Always, &[], convert)
+        Ok(promise)
     }
 
     /// Queue `job` and hand back the slot its reply will be committed into.

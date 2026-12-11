@@ -102,12 +102,15 @@ impl JSTransaction {
             // Lazily started, exactly like `Database.query`: the cursor is
             // prepared on the first `next()`, never by blocking this call.
             let safe_integers = p.inner.safe_integers;
+            let (tx, rx) = ctx.wake_channel::<JobResult>();
             ctx.new_async_iterator(SqlIter::new(
                 p.inner.worker.clone(),
                 Some(p.inner.tx_id),
                 sql,
                 params,
                 safe_integers,
+                tx,
+                rx,
             ))
         })
     }

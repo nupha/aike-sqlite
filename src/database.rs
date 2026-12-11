@@ -128,9 +128,9 @@ pub enum JobResult {
     Closed,
 }
 
-/// Per-job one-shot reply slot: the engine's result slot, so committing from
-/// the worker thread wakes the parked event loop and settles the caller's
-/// Promise without the JS thread ever blocking.
+/// Per-job reply target: the engine's result slot for a Promise reply, or the
+/// cursor's wake channel for a batch. Either delivery wakes the parked event
+/// loop and settles the caller without the JS thread ever blocking.
 /// `None` for fire-and-forget (close, CancelQuery) and — until replay — for a
 /// statement buffered in a queued transaction block, whose reply travels with
 /// the job and settles when that statement actually runs.
@@ -800,6 +800,7 @@ impl JSDatabase {
             // reply on the JS thread, which stalls the event loop for as long
             // as the worker is busy (see `SqlIter`).
             let safe_integers = p.safe_integers;
+            let (tx, rx) = ctx.wake_channel::<JobResult>();
 
             ctx.new_async_iterator(SqlIter::new(
                 p.worker.clone(),
@@ -807,6 +808,8 @@ impl JSDatabase {
                 sql,
                 params,
                 safe_integers,
+                tx,
+                rx,
             ))
         })
     }

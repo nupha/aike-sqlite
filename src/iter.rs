@@ -3,7 +3,10 @@
 
 //! Shared async iterator for SQL query results.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{Receiver, TryRecvError},
+};
 
 use zuqe_zapi::*;
 
@@ -54,10 +57,15 @@ pub(crate) struct SqlIter {
     safe_integers: bool,
     /// Rows already received but not yet handed to JS.
     rows: VecDeque<Vec<rusqlite::types::Value>>,
-    /// Reply slot of the request in flight. Kept across ticks because `Wait`
-    /// re-enters `next` before the worker has answered; at most one request is
-    /// ever outstanding, so the buffered rows stay bounded by `BATCH_ROWS`.
-    inflight: Option<ZqResultSlot<JobResult>>,
+    /// One wake-aware channel per cursor: the worker sends exactly one
+    /// `JobResult` per request, and the send wakes the parked loop, which
+    /// re-enters `next` on the next tick. A cursor is continuous, so it owns a
+    /// stream channel rather than a one-shot result slot.
+    tx: ZqWakeSender<JobResult>,
+    rx: Receiver<JobResult>,
+    /// A request is in flight. At most one is outstanding, so the buffered rows
+    /// stay bounded by `BATCH_ROWS`.
+    inflight: bool,
 }
 
 impl Drop for SqlIter {
@@ -81,6 +89,8 @@ impl SqlIter {
         sql: String,
         params: Vec<rusqlite::types::Value>,
         safe_integers: bool,
+        tx: ZqWakeSender<JobResult>,
+        rx: Receiver<JobResult>,
     ) -> Self {
         Self {
             worker,
@@ -91,7 +101,9 @@ impl SqlIter {
             column_names: Vec::new(),
             safe_integers,
             rows: VecDeque::new(),
-            inflight: None,
+            tx,
+            rx,
+            inflight: false,
         }
     }
 
@@ -99,7 +111,7 @@ impl SqlIter {
     /// doubles up on the worker. `Starting` asks for the cursor, `Streaming`
     /// asks for its next batch.
     fn request_next(&mut self, ctx: ZqCtx<'_>) -> Result<(), ZqError> {
-        if self.inflight.is_some() {
+        if self.inflight {
             return Ok(());
         }
         let kind = match self.phase {
@@ -113,15 +125,16 @@ impl SqlIter {
             },
             Phase::Done => return Ok(()),
         };
-        // Per-request reply slot: this request only ever sees its own answer.
-        let slot = self.worker.request(ctx, Job::new(kind, self.tnx_id))?;
-        self.inflight = Some(slot);
+        // One reply per job over the cursor's stream channel.
+        self.worker
+            .request(ctx, Job::new(kind, self.tnx_id), self.tx.clone())?;
+        self.inflight = true;
         Ok(())
     }
 
     /// Fold one reply into the iterator's state.
     fn accept(&mut self, ctx: ZqCtx<'_>, result: JobResult) -> Result<(), ZqError> {
-        self.inflight = None;
+        self.inflight = false;
         match result {
             JobResult::QueryStart {
                 query_id,
@@ -169,18 +182,13 @@ impl ZqAsyncIterable for SqlIter {
 
             self.request_next(ctx)?;
 
-            // Owned outcome, so the borrow of `self.inflight` ends here.
-            let Some(outcome) = self.inflight.as_ref().map(ZqResultSlot::try_take) else {
-                return Ok(AsyncIterResult::Done);
-            };
-            match outcome {
-                ZqSlotTake::Value(result) => self.accept(ctx, result)?,
+            match self.rx.try_recv() {
+                Ok(result) => self.accept(ctx, result)?,
                 // Still working: let the loop run other work and come back.
-                ZqSlotTake::Empty => return Ok(AsyncIterResult::Wait),
-                // The worker vanished without answering (it never commits, and
-                // dropping its reply settles this instead), so the batch can
+                Err(TryRecvError::Empty) => return Ok(AsyncIterResult::Wait),
+                // Every sender is gone without an answer, so the batch can
                 // never arrive.
-                ZqSlotTake::Abandoned => {
+                Err(TryRecvError::Disconnected) => {
                     self.phase = Phase::Done;
                     return Err(ctx.throw_type("worker closed"));
                 }

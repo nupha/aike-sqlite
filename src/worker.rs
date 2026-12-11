@@ -4,19 +4,19 @@
 //! Shared handle to a per-connection worker thread.
 //!
 //! Bundles the job channel and centralizes the common plumbing: queueing a
-//! job and delivering its result as a Promise.
+//! job and delivering its reply — a Promise for one-shot work, a channel batch
+//! for a cursor.
 //!
-//! Each job carries its own one-shot result slot, so a caller that gives up on
-//! its result (an iterator awaiting a batch, a Promise nobody awaits) can never
-//! steal another's — there is no shared result queue.
+//! Each job replies to its own target: a Promise reply uses the engine's
+//! one-shot result slot; a cursor's batches stream over a wake-aware channel.
+//! Neither shares a result queue with another caller.
 //!
-//! The reply slot is the engine's own `PromiseResultSlot`. Settlement,
-//! keep-alive and the polling job all belong to the engine
-//! ([`ZqCtx::promise_with_result_slot`]); this module only queues work and
-//! commits the answer from the worker thread. [`Reply`] commits a `"worker
-//! closed"` error when a job is dropped unanswered, so no failure path — a
-//! panicking worker, a discarded transaction block, a shut-down channel — can
-//! leave a caller waiting forever.
+//! Settlement, keep-alive and the polling job all belong to the engine
+//! ([`ZqCtx::promise_with_result_slot`] for a Promise, a channel receiver for a
+//! cursor); this module only queues work and delivers the answer from the
+//! worker thread. [`Reply`] delivers a `"worker closed"` error when a job is
+//! dropped unanswered, so no failure path — a panicking worker, a discarded
+//! transaction block, a shut-down channel — can leave a caller waiting forever.
 //!
 //! There is deliberately **no blocking variant**. A synchronous wait on the JS
 //! thread can deadlock outright when the answer depends on other JS work — the
@@ -65,29 +65,31 @@ impl Worker {
     {
         let (promise, slot) =
             ctx.promise_with_result_slot::<JobResult, _>(ZqPromiseKeepAlive::Always, &[], convert)?;
-        job.reply = Some(Reply::new(slot.clone()));
+        job.reply = Some(Reply::slot(slot.clone()));
         self.tx
             .send(job)
             .map_err(|_| ctx.throw_type("worker closed"))?;
         Ok(promise)
     }
 
-    /// Queue `job` and hand back the slot its reply will be committed into.
+    /// Queue `job` and send its reply over `tx`.
     ///
-    /// For callers that drive the slot themselves instead of returning a
+    /// For callers that drive the stream themselves instead of returning a
     /// Promise — the lazy row iterator, which is re-polled by the event loop
-    /// and must return `Wait` while a batch is in flight.
+    /// and returns `Wait` while a batch is in flight. Each job sends exactly one
+    /// `JobResult`, so a cursor's batches arrive in order without a slot per
+    /// request.
     pub(crate) fn request(
         &self,
         ctx: ZqCtx<'_>,
         mut job: Job,
-    ) -> Result<ZqResultSlot<JobResult>, ZqError> {
-        let slot = ctx.new_result_slot::<JobResult>()?;
-        job.reply = Some(Reply::new(slot.clone()));
+        tx: ZqWakeSender<JobResult>,
+    ) -> Result<(), ZqError> {
+        job.reply = Some(Reply::channel(tx));
         self.tx
             .send(job)
             .map_err(|_| ctx.throw_type("worker closed"))?;
-        Ok(slot)
+        Ok(())
     }
 
     /// Fire-and-forget send: `true` on success, `false` if the worker is gone.
@@ -98,42 +100,69 @@ impl Worker {
     }
 }
 
-/// The worker's end of one job's reply slot.
+/// The worker's end of one job's reply.
 ///
-/// Commit with [`send`](Self::send). Dropping it unanswered — a panicking
-/// worker, a block discarded at close, a channel that shut down — commits a
-/// `"worker closed"` error instead, so the caller's Promise settles rather
-/// than hanging. That makes the old `Disconnected` reply path unnecessary.
-pub(crate) struct Reply {
-    slot: Option<ZqResultSlot<JobResult>>,
+/// A Promise reply commits into the engine's result slot; a cursor reply sends
+/// one `JobResult` over its wake channel. Either delivery wakes the parked
+/// loop. Dropping a reply unanswered — a panicking worker, a block discarded at
+/// close, a channel that shut down — delivers a `"worker closed"` error
+/// instead, so the caller settles rather than hanging.
+pub(crate) enum Reply {
+    Slot(Option<ZqResultSlot<JobResult>>),
+    Channel(Option<ZqWakeSender<JobResult>>),
 }
 
 impl Reply {
-    pub(crate) fn new(slot: ZqResultSlot<JobResult>) -> Self {
-        Self { slot: Some(slot) }
+    pub(crate) fn slot(slot: ZqResultSlot<JobResult>) -> Self {
+        Self::Slot(Some(slot))
     }
 
-    /// Commit one result. The slot is single-use, so this consumes the reply;
-    /// any later drop finds nothing to settle.
+    pub(crate) fn channel(tx: ZqWakeSender<JobResult>) -> Self {
+        Self::Channel(Some(tx))
+    }
+
+    /// Deliver one result. The reply target is single-use, so this consumes
+    /// it; any later drop finds nothing to settle.
     pub(crate) fn send(mut self, result: JobResult) {
-        if let Some(slot) = self.slot.take() {
-            let _ = slot.commit(result);
+        match &mut self {
+            Self::Slot(slot) => {
+                if let Some(slot) = slot.take() {
+                    let _ = slot.commit(result);
+                }
+            }
+            Self::Channel(tx) => {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(result);
+                }
+            }
         }
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            let _ = slot.commit(JobResult::Error("worker closed".to_string()));
+        let msg = JobResult::Error("worker closed".to_string());
+        match self {
+            Self::Slot(slot) => {
+                if let Some(slot) = slot.take() {
+                    let _ = slot.commit(msg);
+                }
+            }
+            Self::Channel(tx) => {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(msg);
+                }
+            }
         }
     }
 }
 
 impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Reply")
-            .field("pending", &self.slot.is_some())
-            .finish()
+        let pending = match self {
+            Self::Slot(slot) => slot.is_some(),
+            Self::Channel(tx) => tx.is_some(),
+        };
+        f.debug_struct("Reply").field("pending", &pending).finish()
     }
 }
